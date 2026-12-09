@@ -1799,18 +1799,74 @@ def get_pairs(cf, pair_type='omega'):
     return idx1, idx2
     
 
+def _pair_angle_distance(cf, idx1, idx2, pair_type='omega'):
+    """
+    Distance in two-theta and omega between matched pairs (degrees).
+
+    d_tth   = |tth1 - tth2|
+    d_omega = |omega2 - omega1 - expected|, wrapped to [0, 180], with
+        omega pairs      : expected = 180
+        eta pairs        : expected = s * sign(eta1) * D
+        horizontal pairs : expected = 180 + s * sign(eta1) * D
+    where D = 2 arcsin( sin(theta) / sqrt(1 - cos^2(theta) cos^2(eta1)) ),
+    theta, eta1 are taken from the peak idx1 and s is the omegasign parameter
+    of cf (1 if missing). The relation holds for wedge = chi = 0; with a
+    wedge or chi it is an approximation.
+
+    For 2D peaks off the rotation axis, two-theta differs between the two
+    peaks of a pair (parallax, see locate_omega_pairs), so d_tth is not zero
+    for true pairs.
+
+    Returns
+    -------
+    d_tth, d_omega
+    """
+    d_tth = np.abs(cf.tth[idx1] - cf.tth[idx2])
+    domega = cf.omega[idx2] - cf.omega[idx1]
+    if pair_type == 'omega':
+        expected = 180.
+    else:
+        try:
+            s = float(cf.parameters.get('omegasign'))
+        except (AttributeError, KeyError, TypeError, ValueError):
+            s = 1.
+        th  = np.radians(cf.tth[idx1] / 2.)
+        ceta = np.cos(np.radians(cf.eta[idx1]))
+        D = 2 * np.degrees(np.arcsin(
+            np.sin(th) / np.sqrt(1. - (np.cos(th) * ceta)**2)))
+        expected = s * np.sign(cf.eta[idx1]) * D
+        if pair_type == 'horizontal':
+            expected = expected + 180.
+    d_omega = np.abs(_wrap_eta(domega - expected))
+    return d_tth, d_omega
+
+
 def get_pair_distances(cf, pair_type='omega'):
     """
-    Physical distance in g-vector norm, eta and log(intensity) between matched pairs.
+    Distances between the two peaks of each matched pair.
 
     Returns 
     ---------
-    distances    : dict with keys 'd_gvec', 'd_eta', 'd_logI'
+    distances    : dict with keys
+        'd_g_norm'   : | |g1| - |g2| |  (Angstrom^-1)
+        'd_g_ang'    : angle between g1 and the expected mate direction,
+                       -g2 (g2 for horizontal pairs)  (degrees)
+        'd_eta'      : deviation from the expected eta of the mate  (degrees)
+        'd_tth'      : |tth1 - tth2|  (degrees)
+        'd_omega'    : deviation from the expected omega of the mate  (degrees),
+                       see _pair_angle_distance
+        'd_log_ints' : |log10(I1) - log10(I2)|
     (idx1, idx2) : index positions of pairs in cf
     """
     idx1, idx2 = get_pairs(cf, pair_type)
-    d_gv, d_eta, d_logI = _physical_pair_distance(cf, idx1, idx2, pair_type=pair_type)
-    return {'d_gv': d_gv, 'd_eta':d_eta, 'd_logI':d_logI}, (idx1, idx2)
+    _, d_eta, d_logI = _physical_pair_distance(cf, idx1, idx2, pair_type=pair_type)
+    d_g_ang, _ = _gvec_angle_and_dnorm(cf, idx1, idx2, pair_type=pair_type)
+    n1 = np.sqrt(cf.gx[idx1]**2 + cf.gy[idx1]**2 + cf.gz[idx1]**2)
+    n2 = np.sqrt(cf.gx[idx2]**2 + cf.gy[idx2]**2 + cf.gz[idx2]**2)
+    d_tth, d_omega = _pair_angle_distance(cf, idx1, idx2, pair_type=pair_type)
+    dists = {'d_g_norm': np.abs(n1 - n2), 'd_g_ang': d_g_ang, 'd_eta': d_eta,
+             'd_tth': d_tth, 'd_omega': d_omega, 'd_log_ints': d_logI}
+    return dists, (idx1, idx2)
 
     
 def plot_pair_distances(cf, pair_type='omega', bins=50, log_scale=False, **kwargs):
@@ -1828,25 +1884,29 @@ def plot_pair_distances(cf, pair_type='omega', bins=50, log_scale=False, **kwarg
         
     # -- plot -------------------------------------------------------------
     import matplotlib.pyplot as plt   # not at import: needs a backend
-    fig, axes = plt.subplots(1, 3, figsize=(12, 4))
+    fig, axes = plt.subplots(2, 3, figsize=(14, 8))
     fig.suptitle(
         '{} pair distance distributions  (N={} pairs)'.format(
-            pair_type, len(dists['d_gv']) // 2),
+            pair_type, len(dists['d_g_norm'])),
         fontsize=12, fontweight='bold')
 
     datasets = [
-        (dists['d_gv']  ,   r'gvec distance',             'steelblue'),
-        (dists['d_eta'] ,  r'$\Delta\eta$ ($^\circ$)',    'darkorange'),
-        (dists['d_logI'], r'$\Delta \log_{10}(\rm{Ints})$', 'seagreen')]
+        (dists['d_g_norm'],   r'$\Delta|g|$ ($\AA^{-1}$)',        'steelblue'),
+        (dists['d_g_ang'],    r'g angle ($^\circ$)',               'royalblue'),
+        (dists['d_eta'],      r'$\Delta\eta$ ($^\circ$)',          'darkorange'),
+        (dists['d_tth'],      r'$\Delta 2\theta$ ($^\circ$)',      'purple'),
+        (dists['d_omega'],    r'$\Delta\omega$ from expected ($^\circ$)', 'firebrick'),
+        (dists['d_log_ints'], r'$\Delta \log_{10}(\rm{Ints})$',    'seagreen')]
 
-    for ax, (data, xlabel, color) in zip(axes, datasets):
+    for ax, (data, xlabel, color) in zip(axes.flat, datasets):
         finite = data[np.isfinite(data)]
         ax.hist(finite, bins=bins, color=color, alpha=0.8,
                 edgecolor='white', linewidth=0.4)
         ax.axvline(np.median(finite), color='k', lw=1.5, ls='--',
-                   label='median={:.3f}'.format(np.median(finite)))
+                   label='median={:.3g}'.format(np.median(finite)))
         ax.axvline(np.mean(finite),   color='k', lw=1.0, ls=':',
-                   label='mean={:.3f}'.format(np.mean(finite)))
+                   label='mean={:.3g}'.format(np.mean(finite)))
+        ax.ticklabel_format(axis='x', style='sci', scilimits=(-2, 2))
         ax.set_xlabel(xlabel, fontsize=11)
         ax.set_ylabel('counts', fontsize=10)
         ax.legend(fontsize=9)
