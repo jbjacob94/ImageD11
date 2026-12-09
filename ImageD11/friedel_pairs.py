@@ -150,7 +150,7 @@ class PeakSubsets:
             scan hi :  dty = y0 + dy
             scan lo :  dty = y0 - dy
 
-        Sets ds.scans_subsets: list of Pair namedtuples ('Pair', ['yi_hi', 'yi_lo', 'dty_hi', 'dty_lo'])
+        Sets self.scans_subsets: list of Pair namedtuples ('Pair', ['yi_hi', 'yi_lo', 'dty_hi', 'dty_lo'])
         where yi_* are indices into ds.ybincens.
         """
         if self.is_half_acquisition:
@@ -183,7 +183,7 @@ class PeakSubsets:
             frame A :  dty = y0 + dy ,  omega = w
             frame B :  dty = y0 - dy ,  omega = (w + 180) mod 360
 
-        Sets ds.frames_subsets: list of Pair namedtuples
+        Sets self.frames_subsets: list of Pair namedtuples
         ('Pair', ['yi_A','yi_B','omi_A','omi_B', 'dty_A','dty_B','omega_A','omega_B'])
         with indices yi*, omi* into ds.ybincens and ds.obincens
         """
@@ -255,7 +255,7 @@ class PeakSubsets:
             bin lo :  eta_lo
             bin hi :  eta_lo + 180
 
-        Sets ds.eta_bins_subsets: list of Pair namedtuples ('Pair', ['ei_hi', 'ei_lo', 'eta_hi', 'eta_lo'])
+        Sets self.eta_bins_subsets: list of Pair namedtuples ('Pair', ['ei_hi', 'ei_lo', 'eta_hi', 'eta_lo'])
         where ei_* are indices into self.ebincens.
         """
         self._get_eta_bins(n_bins)
@@ -775,8 +775,8 @@ class FriedelPairIndexer:
         within a certain distance defined by the tolerance thresholds. 
 
         Works for omega-pairs, eta-pairs and horizontal pairs.
-        WARNING: do not use on large (>10M peaks) sanning-3DXRD peakfiles: very slow!
-                 Use the chunk approach instead (self.match_omega_pairs_by_chunks)
+        WARNING: do not use on large (>10M peaks) scanning-3DXRD peakfiles: very slow!
+                 Use the chunk approach instead (self.match_friedel_pairs_by_chunks)
         
         Parameters
         ----------
@@ -868,8 +868,9 @@ class FriedelPairIndexer:
         independently within mirror subsets (mirror dty scans or omega-dty frames),
         then merged into the master columnfile.
         
-        Works only for scanning-3DXRD datasets with a dty column. Only search for
-        omega-pairs. eta-pair search not implemented yet. 
+        Works only for scanning-3DXRD datasets with a dty column. The pair type
+        follows from chunk_type: omega-pairs ('scans', 'frames'), eta-pairs
+        ('eta_bins') or horizontal pairs ('minus_eta_bins').
 
         Parameters
         ----------
@@ -883,7 +884,7 @@ class FriedelPairIndexer:
         reset_psub    : bool (default False). reset self.Peaksubset if True. 
         n_workers     : int number of parallel worker processes.
                         -1 = use all available cores
-        filter_mode   : str; 'strict' or 'relaxed' (default strict)
+        filter_mode   : str; 'strict' or 'relaxed' (default relaxed)
                         see also : self.match_friedel_pairs, self.run_pairing
                         
         Returns
@@ -916,7 +917,8 @@ class FriedelPairIndexer:
         pilot_chunk = 'scans' if chunk_type == 'frames' else chunk_type
         pilot_valid = getattr(Psub, 'valid_' + pilot_chunk + '_subsets')
 
-        # pick a pair near the middle 
+        # pick the first valid pair: for 'scans' with an odd number of dty bins
+        # this is the central scan (y0, y0); for eta bins it is eta = -180 deg
         s0 = 0
         while not pilot_valid[s0]:
             s0 += 1
@@ -1043,8 +1045,8 @@ class FriedelPairIndexer:
         omega_pair 0:  peak p00  ,  peak p01
         omega_pair 1:  peak p10  ,  peak p11
 
-        Both match_omega_pairs() and match_eta_pairs() must have been called
-        first so that 'omega_pair_id' and 'eta_pair_id' columns exist in self.cf.
+        match_friedel_pairs(_by_chunks) must have been run first for both
+        omega and eta pairs so that 'omega_pair_id' and 'eta_pair_id' columns exist in self.cf.
 
         Writes a new column 'quadruplet_id' to self.cf:
             -1  : peak not part of any quadruplet
@@ -1265,7 +1267,7 @@ class FriedelPairIndexer:
         ----------
         idx1, idx2   : index arrays into self.cf (reference / partner subset)
         dist_cutoff  : float -- initial normalised cutoff for the pilot KDTree
-        verbose      : bool
+        pair_type    : 'omega', 'eta' or 'horizontal'
 
         Returns
         -------
@@ -1696,7 +1698,7 @@ def _run_pairing(cf, idx1, idx2,
     n_steps     : int   -- number of distance increments in iterative search
     t_max       : max execution time (seconds) -- stop early if exceeded
     verbose     : bool
-    filter_mode: 'strict' or 'relaxed' (default: strict) 
+    filter_mode: 'strict' or 'relaxed' (default: relaxed) 
             "strict"  -> tolerance filter applied at each KDtree search iteration.
                          slower but less likely to miss pairs 
             "relaxed" -> pairs are accumulated without filtering at each KDTree
@@ -2112,7 +2114,7 @@ def update_geometry_fpairs(cf, ds=None, add_xyz_lab=False, relocate_pairs=True):
    -  cf : ImageD11 ColumnFile 
    -  ds : ImageD11.sinogram dataset (optional).
    -  add_xyz_lab : bool, optional. Add corrected lab-frame coordinates to cf
-   - relocate_fpairs
+   - relocate_pairs : bool, optional. Add 'sx', 'sy' from locate_omega_pairs
     """
     if cf.parameters is None:
         raise ValueError(
