@@ -18,10 +18,10 @@ Usage -- submit to slurm:
  
 Pairing options JSON keys (all optional -- defaults shown):
     # tolerances
-    tol_gv             : 0.05
+    tol_ang_g          : 1.0           (deg, angle between g1 and the mate direction)
+    tol_dg_rel         : 0.01          (relative |g| difference, ~ 2 dx_max / L)
     tol_eta            : 0.2
     tol_logI           : null          (null -> np.inf)
-    weights            : {"gx":1,"gy":1,"gz":1,"eta":1,"I":1}
     # pairing strategy
     pair_type          : "all"         ("omega" | "eta" | "horizontal" | "all"
                                         or a list, e.g. ["omega"])
@@ -77,11 +77,10 @@ class Options:
  
     def __init__(self):
         # -- tolerances ------------------------------------------------
-        self.tol_gv              = 0.05
+        self.tol_ang_g           = 1.0
+        self.tol_dg_rel          = 0.01
         self.tol_eta             = 0.2
         self.tol_logI            = None    # None -> np.inf at runtime
-        self.weights             = {'gx': 1., 'gy': 1., 'gz': 1.,
-                                    'eta': 1., 'I': 1.}
         # -- pairing strategy ------------------------------------------
         self.pair_type           = 'all'   # 'omega' | 'eta' | 'horizontal' | 'all' | list
         self.filter_mode         = 'relaxed'
@@ -485,11 +484,11 @@ def match_friedel_pairs_pipeline(dsfile,
         # -- initialise FriedelPairIndexer -----------------------------
         FPIndexer = fp.FriedelPairIndexer(
             cf, ds,
-            tol_gv   = opts.tol_gv,
             tol_eta  = opts.tol_eta,
             tol_logI = opts.tol_logI_value,
-            weights  = opts.weights,
-            n_steps  = opts.n_steps)
+            n_steps  = opts.n_steps,
+            tol_ang_g  = opts.tol_ang_g,
+            tol_dg_rel = opts.tol_dg_rel)
  
         # -- run pairing for requested pair_type(s) --------------------
         if opts.pair_type == 'all':
