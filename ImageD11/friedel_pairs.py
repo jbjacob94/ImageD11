@@ -31,7 +31,6 @@ from contextlib import contextmanager
 from tqdm import tqdm
 
 import scipy.spatial
-from scipy.sparse import csr_matrix
 
 from ImageD11 import columnfile, transform
 
@@ -706,7 +705,18 @@ class FriedelPairIndexer:
     tol_logI    : float -- log10(intensity) tolerance (np.inf to ignore)
     weights     : ignored, kept for backward compatibility. The search space
                   is scaled by the tolerances (see _search_space).
-    n_steps     : int -- number of distance increments in iterative KDTree search
+    n_steps     : ignored, kept for backward compatibility (one-pass search,
+                  see match_pairs)
+    tol_omega   : float -- deviation from the expected omega of the mate
+                  (degrees, see _pair_angle_distance). np.inf to ignore.
+    k_neighbours: int -- max number of candidates per peak (see match_pairs)
+    intensity_tie_window : None | float -- use intensity to choose between
+                  candidates that are about equally close: the candidates
+                  within this distance of a peak's closest candidate are
+                  ranked by intensity ratio |ln(I1/I2)|. The distance is in
+                  search-space units (see _search_space): 1 = one tolerance,
+                  e.g. 0.2 = 20 % of the tolerances.
+                  None (default): distance only. See match_pairs.
     tol_ang_g   : float -- angle between g1 and the expected mate direction (degrees)
     tol_dg_rel  : float -- relative difference of g-vector norms, |ln|g1| - ln|g2||.
                   For an omega pair from a source at distance dx from the rotation
@@ -719,7 +729,8 @@ class FriedelPairIndexer:
 
     def __init__(self, cf, ds,
                  tol_gv=None, tol_eta=0.5, tol_logI=np.inf,
-                 weights=None, n_steps=5, tol_ang_g=1.0, tol_dg_rel=0.01):
+                 weights=None, n_steps=None, tol_ang_g=1.0, tol_dg_rel=0.01,
+                 tol_omega=np.inf, k_neighbours=8, intensity_tie_window=None):
 
         self.cf      = cf
         self.ds      = ds
@@ -727,7 +738,9 @@ class FriedelPairIndexer:
         self.tol_logI = tol_logI
         self.tol_ang_g = tol_ang_g
         self.tol_dg_rel = tol_dg_rel
-        self.n_steps  = n_steps
+        self.tol_omega = tol_omega
+        self.k_neighbours = k_neighbours
+        self.intensity_tie_window = intensity_tie_window
         self.PeakSubsets = None   # filled by set_peak_subsets()
         self.outputs     = []     # filled by run_pairing() / match_*_pairs()
         self.logger = logging.getLogger(__name__ + '.FriedelPairIndexer')
@@ -735,21 +748,26 @@ class FriedelPairIndexer:
         if weights is not None or tol_gv is not None:
             self.logger.warning('tol_gv and weights are ignored: use tol_ang_g, '
                                 'tol_dg_rel and tol_eta')
+        if n_steps is not None:
+            self.logger.warning('n_steps is ignored: the KD-tree search is '
+                                'done in one pass (see k_neighbours)')
 
     def __repr__(self):
         return (
             'FriedelPairIndexer('
             'cf: {cf_rows} peaks, '
             'tol_ang_g={tol_ang_g}, tol_dg_rel={tol_dg_rel}, '
-            'tol_eta={tol_eta}, tol_logI={tol_logI}, '
-            'n_steps={n_steps}, '
+            'tol_eta={tol_eta}, tol_omega={tol_omega}, tol_logI={tol_logI}, '
+            'k_neighbours={k}, intensity_tie_window={tie}, '
             'outputs={n_out} chunk(s))'.format(
                 cf_rows=self.cf.nrows if self.cf is not None else None,
                 tol_ang_g=self.tol_ang_g,
                 tol_dg_rel=self.tol_dg_rel,
                 tol_eta=self.tol_eta,
+                tol_omega=self.tol_omega,
                 tol_logI=self.tol_logI,
-                n_steps=self.n_steps,
+                k=self.k_neighbours,
+                tie=self.intensity_tie_window,
                 n_out=len(self.outputs)))
 
     def set_peak_subsets(self, n_eta_bins=360, y0=None):
@@ -778,15 +796,16 @@ class FriedelPairIndexer:
     # ------------------------------------------------------------------
     def match_friedel_pairs(self, pair_type = 'omega',
                             drop_unpaired=False,
-                            filter_mode = 'relaxed',
+                            filter_mode = None,
                             doplot=True,
-                            timeout = 120):
+                            timeout = 120,
+                            n_threads = -1):
         """
         Find Friedel pairs using a KDTree approach. The columnfile is split
         into two symmetric parts, and the symmetric partner is flipped to match
-        with the reference subset. Two KDtrees are build with these subset and
-        an iterative nearerst-neighbor search is performed to find the pairs
-        within a certain distance defined by the tolerance thresholds. 
+        with the reference subset. A KD-tree search gives the candidates within
+        the tolerance thresholds, and pairs are matched one-to-one, shortest
+        distance first (see match_pairs).
 
         Works for omega-pairs, eta-pairs and horizontal pairs.
         WARNING: do not use on large (>10M peaks) scanning-3DXRD peakfiles: very slow!
@@ -796,11 +815,12 @@ class FriedelPairIndexer:
         ----------
         pair_type     : str; 'omega', 'eta' or 'horizontal'
         drop_unpaired : bool; If True non-paired peaks are filtered out from self.cf 
-        timeout       : float; max execution time (s) before timeout for _run_pairing.
-        filter_mode   : str; 'strict' or 'relaxed'
-                        controls how threshold filtering is performed during the search
-                        strict is slower but allows higher completeness for pair matching
-                        see also: self.run_pairing
+        n_threads     : int; threads for the KD-tree queries (-1: all cores)
+        timeout       : None | float; time limit (s) for the search, see
+                        match_pairs (t_max). Default 120 s; None: no limit.
+        filter_mode   : ignored, kept for backward compatibility. Tolerances
+                        are always applied to the candidates before matching
+                        (see match_pairs).
         Returns
         -------
         adds new colum '<pair_type>_pair_id' to self.cf
@@ -828,9 +848,9 @@ class FriedelPairIndexer:
         # -- 2. pair matching ----------------------------------------
         verbose = self.logger.getEffectiveLevel() < 30
         self.run_pairing(idx1, idx2,
-                         pair_type   = pair_type,
-                         filter_mode = filter_mode,
-                         t_max = timeout)
+                         pair_type = pair_type,
+                         t_max = timeout,
+                         n_threads = n_threads)
         
         self.merge_outputs(pair_type     = pair_type,
                            drop_broken   = True,
@@ -843,7 +863,7 @@ class FriedelPairIndexer:
 
     def match_friedel_pairs_by_chunks(self,
                                      chunk_type ='scans', 
-                                     filter_mode='relaxed',
+                                     filter_mode=None,
                                      n_eta_bins = 360,
                                      drop_unpaired = False,
                                      extended_bin_search=False,
@@ -873,8 +893,9 @@ class FriedelPairIndexer:
         reset_psub    : bool (default False). reset self.Peaksubset if True. 
         n_workers     : int number of parallel worker processes.
                         -1 = use all available cores
-        filter_mode   : str; 'strict' or 'relaxed' (default relaxed)
-                        see also : self.match_friedel_pairs, self.run_pairing
+        timeout       : None | float; time limit (s) per chunk, see
+                        match_pairs (t_max). Default 120 s; None: no limit.
+        filter_mode   : ignored, kept for backward compatibility.
                         
         Returns
         -------
@@ -934,12 +955,9 @@ class FriedelPairIndexer:
                 idx1, idx2 = self.PeakSubsets.select_pair(pid, chunk_type, return_as='idx')
 
             worker_args.append((
-                pid, idx1, idx2,
-                pair_type,
-                filter_mode,
-                self.tol_eta, self.tol_logI,
-                self.tol_ang_g, self.tol_dg_rel,
-                self.n_steps, timeout, verbose,
+                pid, idx1, idx2, pair_type,
+                self._pairing_kwargs(n_threads=1, verbose=verbose,
+                                     t_max=timeout),
             ))
 
         self.logger.info('  %d chunks  |  %d worker(s)  |  %d cores available',
@@ -950,7 +968,7 @@ class FriedelPairIndexer:
         try:
             if n_workers == 1:
                 # serial path -- useful for debugging, avoids fork overhead
-                raw_results = [_worker_run_pairing(a) for a in tqdm(worker_args)]
+                raw_results = [_worker_match_pairs(a) for a in tqdm(worker_args)]
             else:
                 ctx  = mp.get_context('fork')
                 with ctx.Pool(processes=n_workers,
@@ -958,7 +976,7 @@ class FriedelPairIndexer:
                     raw_results = list(
                     tqdm(
                             pool.imap_unordered(
-                                _worker_run_pairing, worker_args),
+                                _worker_match_pairs, worker_args),
                             total=len(worker_args),
                         )
                     )
@@ -1210,25 +1228,31 @@ class FriedelPairIndexer:
 
 
         
+    def _pairing_kwargs(self, n_threads=1, verbose=False, t_max=120):
+        """ keyword arguments of match_pairs from the indexer settings """
+        return dict(tol_eta      = self.tol_eta,
+                    tol_logI     = self.tol_logI,
+                    tol_ang_g    = self.tol_ang_g,
+                    tol_dg_rel   = self.tol_dg_rel,
+                    tol_omega    = self.tol_omega,
+                    k_neighbours = self.k_neighbours,
+                    intensity_tie_window  = self.intensity_tie_window,
+                    n_threads    = n_threads,
+                    t_max        = t_max,
+                    verbose      = verbose)
+
     def run_pairing(self, idx1, idx2,
                     pair_type='omega',
-                    filter_mode = 'strict',
-                    t_max = 120):
-        """ class-level launcher for _run_pairing"""
+                    filter_mode = None,
+                    t_max = 120,
+                    n_threads = -1):
+        """ class-level launcher for match_pairs.
+        t_max: time limit (s), default 120; None: no limit (see match_pairs).
+        filter_mode: ignored, kept for backward compatibility """
 
         verbose = self.logger.getEffectiveLevel() < 30
-
-        results =  _run_pairing(self.cf, idx1, idx2,
-                                pair_type   = pair_type,
-                                filter_mode = filter_mode,
-                                tol_eta     = self.tol_eta,
-                                tol_logI    = self.tol_logI,
-                                tol_ang_g   = self.tol_ang_g,
-                                tol_dg_rel  = self.tol_dg_rel,
-                                n_steps     = self.n_steps,
-                                verbose     = verbose,
-                                t_max       = t_max)
-        
+        results = match_pairs(self.cf, idx1, idx2, pair_type=pair_type,
+                              **self._pairing_kwargs(n_threads, verbose, t_max))
         self.outputs.append(results)
 
         
@@ -1263,7 +1287,10 @@ class FriedelPairIndexer:
         if valid_outputs:
             # -- collect all candidates ----------------------------------------
             # idx_ref and idx_partner are the two interleaved entries per pair
-            cand_dist  = np.concatenate([o['d_gv'][0::2]    for o in valid_outputs])
+            # rank by distance in the search space (same metric as the
+            # matching); 'd_gv' for outputs that have no 'dist'
+            cand_dist  = np.concatenate([o.get('dist', o['d_gv'])[0::2]
+                                         for o in valid_outputs])
             cand_i1    = np.concatenate([o['idx'][0::2]     for o in valid_outputs])
             cand_i2    = np.concatenate([o['idx'][1::2]     for o in valid_outputs])
 
@@ -1420,68 +1447,6 @@ def _search_space(cf, idx, tol_ang_g, tol_dg_rel, tol_eta, flip=None):
         sign_eta])
     return space
 
-# slow whith large dist_cutoff
-#def _compute_dist_matrix__(space_ref, space_partner, dist_cutoff):
-#    """
-#    Build sparse distance matrix between reference and partner search spaces.
-#    """
-#    tree_ref     = scipy.spatial.cKDTree(space_ref)
-#    tree_partner = scipy.spatial.cKDTree(space_partner)
-#    dij = csr_matrix(tree_ref.sparse_distance_matrix(tree_partner, dist_cutoff))
-#    return dij
-
-def _compute_dist_matrix(space_ref, space_partner, dist_cutoff):
-    """
-    Find nearest neighbour in space_partner for each point in space_ref,
-    within dist_cutoff. Returns as a sparse matrix. 
-    """
-    tree_partner = scipy.spatial.cKDTree(space_partner)
-    # k=1: only the single nearest neighbour
-    dists, col_ind = tree_partner.query(
-        space_ref,
-        k=1,
-        distance_upper_bound=dist_cutoff)
-
-    # filter out points with no neighbour within cutoff
-    valid    = np.isfinite(dists)
-    row_ind  = np.where(valid)[0]
-    col_ind  = col_ind[valid]
-    dists    = dists[valid]
-
-    dij = csr_matrix(
-        (dists, (row_ind, col_ind)),
-        shape=(len(space_ref), len(space_partner)))
-    return dij
-
-def _clean_dist_matrix(dij, verbose=True):
-    """
-    Clean sparse distance matrix to ensure 1-to-1 peak matching.
-    Returns row,col indices in dij and corresponding pair distances (dist)
-    """
-    if dij.nnz == 0:
-        return np.array([]), np.array([], dtype=int), np.array([], dtype=int)
-
-    nnz_col = np.count_nonzero(dij.getnnz(axis=0))
-    nnz_row = np.count_nonzero(dij.getnnz(axis=1))
-    N_candidates = min(nnz_col, nnz_row)
-
-    coo   = dij.tocoo()
-    rows, cols, dists = coo.row, coo.col, coo.data
-
-    # pass 1: for each column keep only the closest row (lowest row on ties)
-    order = np.lexsort((rows, dists, cols))
-    keep  = order[np.r_[True, cols[order][1:] != cols[order][:-1]]]
-    rows, cols, dists = rows[keep], cols[keep], dists[keep]
-
-    # pass 2: for each row keep only the closest column (lowest column on ties)
-    order = np.lexsort((cols, dists, rows))
-    keep  = order[np.r_[True, rows[order][1:] != rows[order][:-1]]]
-    rows, cols, dists = rows[keep], cols[keep], dists[keep]
-
-    if verbose:
-        print('{} pairs kept out of {} possible matches'.format(len(rows), N_candidates))
-    return dists, rows, cols
-
 def _physical_pair_distance(cf, idx1, idx2, pair_type='omega'):
     """
     Physical distance in g-vector norm, eta and log(intensity) between matched pairs.
@@ -1534,16 +1499,30 @@ def _gvec_angle_and_dnorm(cf, idx1, idx2, pair_type='omega'):
     return angle, d_rel
 
 def _filter_pairs_physical(cf, idx1, idx2, pair_type, tol_eta=1.0,
-                           tol_logI=1.0, tol_ang_g=1.0, tol_dg_rel=0.01):
+                           tol_logI=np.inf, tol_omega=np.inf):
     """
-    Filter matched pairs using physical tolerances.
-    Return bool mask on idx1,idx2 for pairs that pass all tolerances
+    Filter candidate pairs using the tolerances that the search space does
+    not test exactly: eta (the search space only keeps the sign of eta),
+    omega (deviation from the expected omega of the mate, see
+    _pair_angle_distance) and log10(intensity). The g-vector angle and norm
+    tolerances are tested exactly in the search space (see _space_box_mask).
+    Return bool mask on idx1, idx2 for pairs that pass all tolerances.
     """
     _, d_eta, d_logI = _physical_pair_distance(cf, idx1, idx2, pair_type)
-    angle, d_rel = _gvec_angle_and_dnorm(cf, idx1, idx2, pair_type)
     mask = (d_eta < tol_eta) & (d_logI < tol_logI)
-    mask &= (angle < tol_ang_g) & (d_rel < tol_dg_rel)
+    if np.isfinite(tol_omega):
+        _, d_omega = _pair_angle_distance(cf, idx1, idx2, pair_type)
+        mask &= d_omega < tol_omega
     return mask
+
+def _space_box_mask(space1, space2):
+    """
+    Exact g-vector tolerances, from the search space (see _search_space):
+    |u1 - u2| <= 1 on the unit-vector axes  <=>  angle <= tol_ang_g
+    |ln|g1| - ln|g2|| <= 1 on axis 3         <=>  norm mismatch <= tol_dg_rel
+    """
+    dv = space1 - space2
+    return ((dv[:, :3]**2).sum(axis=1) <= 1.) & (np.abs(dv[:, 3]) <= 1.)
 
 def _wrong_omegas(cf, idx1, idx2, tol=1e-4):
     """ remove dubious pairs for eta pairing"""
@@ -1551,19 +1530,86 @@ def _wrong_omegas(cf, idx1, idx2, tol=1e-4):
     wrong =  np.abs(_wrap_eta(diff)) < tol
     return wrong
 
-def _run_pairing(cf, idx1, idx2,
-                 pair_type='omega',
-                 filter_mode='relaxed',
-                 tol_eta=0.5,
-                 tol_logI=np.inf,
-                 tol_ang_g=1.0,
-                 tol_dg_rel=0.01,
-                 n_steps=5,
-                 t_max = 120,
-                 verbose=True):
+def _kdtree_query(tree, x, k, dist_max, n_threads=1):
+    """cKDTree.query with threads when scipy supports it (workers: scipy >= 1.6,
+    n_jobs: scipy < 1.6). Always returns 2D arrays (len(x), k)."""
+    try:
+        d, j = tree.query(x, k=k, distance_upper_bound=dist_max,
+                          workers=n_threads)
+    except TypeError:
+        try:
+            d, j = tree.query(x, k=k, distance_upper_bound=dist_max,
+                              n_jobs=n_threads)
+        except TypeError:
+            d, j = tree.query(x, k=k, distance_upper_bound=dist_max)
+    return d.reshape(len(x), -1), j.reshape(len(x), -1)
+
+def _greedy_match(rows, cols, cost):
+    """
+    Greedy 1-to-1 matching on candidate edges (rows[i], cols[i], cost[i]):
+    edges are taken by increasing cost (ties: lowest row, then lowest col)
+    and accepted when both peaks are still free.
+
+    Vectorised: edges are sorted once; then each round accepts every edge
+    that is the first (best) edge of its row AND of its column, and removes
+    the edges touching a peak matched in this round. Such an edge is
+    accepted by the sequential loop too, so the result is the same.
+
+    Returns rows, cols of the accepted edges.
+    """
+    if len(rows) == 0:
+        return np.zeros(0, dtype=int), np.zeros(0, dtype=int)
+    order = np.lexsort((cols, rows, cost))
+    rows, cols = rows[order], cols[order]
+    nr, nc = rows.max() + 1, cols.max() + 1
+    out_r, out_c = [], []
+    while len(rows):
+        pos = np.arange(len(rows))
+        # first edge of each row / column: write in reverse order, last write wins
+        first_r = np.full(nr, -1, dtype=int)
+        first_r[rows[::-1]] = pos[::-1]
+        first_c = np.full(nc, -1, dtype=int)
+        first_c[cols[::-1]] = pos[::-1]
+        acc = (first_r[rows] == pos) & (first_c[cols] == pos)
+        out_r.append(rows[acc])
+        out_c.append(cols[acc])
+        used_r = np.zeros(nr, dtype=bool)
+        used_r[rows[acc]] = True
+        used_c = np.zeros(nc, dtype=bool)
+        used_c[cols[acc]] = True
+        keep = ~used_r[rows] & ~used_c[cols]
+        rows, cols = rows[keep], cols[keep]
+    return np.concatenate(out_r), np.concatenate(out_c)
+
+def match_pairs(cf, idx1, idx2,
+                pair_type='omega',
+                tol_eta=0.5,
+                tol_logI=np.inf,
+                tol_ang_g=1.0,
+                tol_dg_rel=0.01,
+                tol_omega=np.inf,
+                k_neighbours=8,
+                intensity_tie_window=None,
+                n_threads=1,
+                block_size=500000,
+                t_max=120,
+                verbose=True):
     """
     Find Friedel pairs between two subsets of cf defined by idx1, idx2.
     Does NOT write to cf: returns a result dict
+
+    Method (one KD-tree pass, greedy matching by distance):
+      0. mutual nearest neighbours (k=1 query in both directions) that pass
+         the tolerances are accepted at once: such an edge is the shortest
+         of its row and of its column, so step 2 would accept it anyway.
+      1. for the remaining peaks, query the k_neighbours nearest candidates
+         within dist_max = sqrt(3) (the ball that contains the tolerance box,
+         see _search_space), by blocks of rows; keep only the candidates that
+         pass all tolerances (exact g angle / norm in the search space, then
+         eta, omega, intensity).
+      2. greedy 1-to-1 matching of the candidates, shortest distance first
+         (_greedy_match). A candidate that fails a tolerance never blocks a
+         peak, and every peak can still be paired with its next candidate.
 
     Parameters
     ----------
@@ -1574,205 +1620,189 @@ def _run_pairing(cf, idx1, idx2,
     tol_logI    : float -- log10(intensity) tolerance (np.inf to ignore)
     tol_ang_g   : float -- angle between g1 and the expected mate direction (degrees)
     tol_dg_rel  : float -- relative difference of g-vector norms (see FriedelPairIndexer)
-    n_steps     : int   -- number of distance increments in iterative search
-    t_max       : max execution time (seconds) -- stop early if exceeded
+    tol_omega   : float -- deviation from the expected omega of the mate
+                  (degrees, see _pair_angle_distance). np.inf to ignore.
+    k_neighbours: int -- max number of candidates per peak. It only caps
+                  memory (N * k candidates); it must exceed the number of
+                  candidates within the tolerances (clusters of near-identical
+                  peaks in 2D scanning data). A warning is logged when the
+                  k-th candidate of a peak still passes the tolerances.
+    intensity_tie_window : None | float -- use intensity to choose between
+                  candidates that are about equally close.
+                  None (default): candidates are ranked by their distance in
+                  the search space only.
+                  float w: for each reference peak, the candidates within w
+                  of its closest candidate (d <= d_min + w) count as equally
+                  close and are ranked by intensity: the one whose intensity
+                  is closest to the reference peak (smallest |ln(I1/I2)|)
+                  comes first. Candidates farther than d_min + w come after,
+                  ranked by distance. Distances are in search-space units,
+                  where 1 is one tolerance (see _search_space): w = 0.2 means
+                  "equally close within 20 % of the tolerance".
+                  Useful for clusters of near-identical candidates (2D peaks
+                  of the same reflection over neighbouring dty). The intensity
+                  ratio of the two peaks of a pair also changes with absorption
+                  and beam profile: use with care.
+    n_threads   : int -- threads for the KD-tree queries (-1: all; needs
+                  scipy >= 1.6, otherwise one thread)
+    block_size  : int -- rows per KD-tree query block (memory)
+    t_max       : None | float -- time limit (seconds). Checked after step 0
+                  and after each block of step 1: when exceeded, the search
+                  stops and the candidates found so far are matched (peaks of
+                  the blocks not searched stay unpaired). The step in progress
+                  is not interrupted, so a block (about 2-5 s per million
+                  peaks) can run past the limit. Default 120 s; None: no limit.
     verbose     : bool
-    filter_mode: 'strict' or 'relaxed' (default: relaxed) 
-            "strict"  -> tolerance filter applied at each KDtree search iteration.
-                         slower but less likely to miss pairs 
-            "relaxed" -> pairs are accumulated without filtering at each KDTree
-                        search iterations. tolerance filter is applied once after
-                        search loop is completed.
-                        Faster but may miss some pairs. 
-   
-    result dict: keys 'idx', 'pair_id'
+
+    result dict: keys 'idx', 'pair_id', 'd_gv', 'dist'
                  idx     : (2*N,), interleaved pairs indices [r0,p0,r1,p1,...]
                  pair_id : (2*N,), unique pair identifier
+                 d_gv    : (2*N,), |g1 +/- g2| (Angstrom^-1)
+                 dist    : (2*N,), distance in the search space
     """
     def _print(msg):
         if verbose:
             print(msg)
 
-    def _section(title):
-        if verbose:
-            print('\n{}'.format('-' * 50))
-            print('  {}'.format(title))
-            print('{}'.format('-' * 50))
-
-    def _progress_bar(n_paired, n_total, width=30):
-        frac   = n_paired / n_total if n_total > 0 else 0
-        filled = int(width * frac)
-        bar    = '#' * filled + '.' * (width - filled)
-        return '  [{bar}] {pct:.1f}%  ({n}/{tot})'.format(
-            bar=bar, pct=100 * frac, n=n_paired, tot=n_total)
-
-    # -- 1. Initialisation ---------------------------------------------
-    _section('FRIEDEL PAIR SEARCH  [{}]'.format(pair_type))
-
-    free1    = np.ones(len(idx1), dtype=bool)
-    free2    = np.ones(len(idx2), dtype=bool)
-    partner1 = np.full(len(idx1), -1, dtype=int)
+    idx1 = np.asarray(idx1, dtype=int)
+    idx2 = np.asarray(idx2, dtype=int)
     dist_max = np.sqrt(3.)   # corner of the unit tolerance box, see _search_space
-    dist_steps = np.linspace(dist_max / n_steps, dist_max, n_steps)
-    n_total    = min(len(idx1), len(idx2))
-        
+    n_total  = min(len(idx1), len(idx2))
+    _print('\n{}\n  FRIEDEL PAIR SEARCH  [{}]\n{}'.format('-' * 50, pair_type, '-' * 50))
     _print('  Subsets    : {} + {} peaks'.format(len(idx1), len(idx2)))
-    _print('  Tolerances : angle={} deg  dg_rel={}  eta={} deg  logI={}'.format(
-            tol_ang_g, tol_dg_rel, tol_eta, tol_logI))
-    _print('  dist_max   : {:.4f}  ({} steps)'.format(dist_max, n_steps))
+    _print('  Tolerances : angle={} deg  dg_rel={}  eta={} deg  omega={} deg  logI={}'.format(
+            tol_ang_g, tol_dg_rel, tol_eta, tol_omega, tol_logI))
 
-    # -- 2. Iterative matching -----------------------------------------
-    _section('ITERATIVE PAIR MATCHING [{} steps]'.format(len(dist_steps)) )
+    empty = {'idx'    : np.array([], dtype=int),
+             'pair_id': np.array([], dtype=int),
+             'd_gv'   : np.array([], dtype=float),
+             'dist'   : np.array([], dtype=float)}
+    if n_total == 0:
+        _print('  WARNING: empty subset -- returning empty output.')
+        return empty
 
-    t_start  = _perf_counter()
-    timed_out = False
+    t_start = _perf_counter()
+    space1 = _search_space(cf, idx1, tol_ang_g, tol_dg_rel, tol_eta)
+    space2 = _search_space(cf, idx2, tol_ang_g, tol_dg_rel, tol_eta, flip=pair_type)
 
-    for i, dist_cutoff in enumerate(dist_steps):
+    def _passes(r, c):
+        ok = _space_box_mask(space1[r], space2[c])
+        ok[ok] = _filter_pairs_physical(cf, idx1[r[ok]], idx2[c[ok]], pair_type,
+                                        tol_eta, tol_logI, tol_omega)
+        ok[ok] = ~_wrong_omegas(cf, idx1[r[ok]], idx2[c[ok]])
+        return ok
 
-         # -- timeout check ---------------
-        elapsed = _perf_counter() - t_start
-        if elapsed > t_max:
-            timed_out = True
-            logger.warning(
-                '_run_pairing timed out after %.1f s at step %d/%d '
-                '(cutoff=%.4f). Returning %d pairs matched so far. '
-                'Consider tightening tolerances.',
-                elapsed, i + 1, n_steps, dist_cutoff, (~free1).sum())
-            break
-        
-        if free1.sum() < 1 or free2.sum() < 1:
-            _print('  No free peaks remaining -- stopping early.')
-            break
-            
-        # -- indices into global cf ---------
-        cur_idx1 = idx1[free1]
-        cur_idx2 = idx2[free2]
+    # -- 0. mutual nearest neighbours ----------------------------------
+    # skipped with intensity_tie_window: the matching cost is then not the distance
+    r0 = c0 = np.zeros(0, dtype=int)
+    if intensity_tie_window is None:
+        d12, j12 = _kdtree_query(scipy.spatial.cKDTree(space2), space1, 1, dist_max, n_threads)
+        d21, j21 = _kdtree_query(scipy.spatial.cKDTree(space1), space2, 1,
+                                 dist_max, n_threads)
+        r0 = np.nonzero(np.isfinite(d12[:, 0]))[0]
+        c0 = j12[r0, 0]
+        mutual = np.isfinite(d21[c0, 0]) & (j21[c0, 0] == r0)
+        r0, c0 = r0[mutual], c0[mutual]
+        ok = _passes(r0, c0)
+        r0, c0 = r0[ok], c0[ok]
+        _print('  step 0 : {} mutual nearest neighbours accepted'.format(len(r0)))
 
-         # -- search space construction -----
-        space_1 = _search_space(cf, cur_idx1, tol_ang_g, tol_dg_rel, tol_eta)
-        space_2 = _search_space(cf, cur_idx2, tol_ang_g, tol_dg_rel, tol_eta,
-                                flip=pair_type)
+    # -- 1. candidates for the remaining peaks -------------------------
+    free1 = np.ones(len(idx1), dtype=bool)
+    free1[r0] = False
+    free2 = np.ones(len(idx2), dtype=bool)
+    free2[c0] = False
+    rows_left = np.nonzero(free1)[0]
+    R, C, D = [], [], []
+    n_saturated = 0
+    if free2.any() and len(rows_left):
+        cols_left = np.nonzero(free2)[0]
+        tree2_left = scipy.spatial.cKDTree(space2[cols_left])
+        for b in range(0, len(rows_left), block_size):
+            elapsed = _perf_counter() - t_start
+            if t_max is not None and elapsed > t_max:
+                logger.warning(
+                    'match_pairs timed out after %.1f s: %d of %d peaks not '
+                    'searched stay unpaired. Increase t_max, tighten the '
+                    'tolerances or use chunks.', elapsed,
+                    len(rows_left) - b, len(idx1))
+                break
+            rb = rows_left[b:b + block_size]
+            d, j = _kdtree_query(tree2_left, space1[rb], k_neighbours,
+                                 dist_max, n_threads)
+            found = np.isfinite(d)
+            # saturated: the k-th (farthest) candidate still passes the
+            # tolerances, so a farther one might too
+            last = np.nonzero(found[:, -1])[0]
+            if len(last):
+                n_saturated += int(_passes(rb[last], cols_left[j[last, -1]]).sum())
+            r = rb[np.nonzero(found)[0]]
+            c = cols_left[j[found]]
+            d = d[found]
+            ok = _passes(r, c)
+            R.append(r[ok]); C.append(c[ok]); D.append(d[ok])
+    if n_saturated > 0:
+        logger.warning('%d peaks have %d or more candidates within the '
+                       'tolerances: some pairs may be missed. Increase '
+                       'k_neighbours or tighten the tolerances.',
+                       n_saturated, k_neighbours)
 
-        # -- KDTree distance matrix
-        dij = _compute_dist_matrix(space_1, space_2, dist_cutoff)
-        if dij.nnz == 0:
-            _print('  step {i}/{n}  cutoff={c:.4f}  -> no candidates'.format(
-                i=i+1, n=n_steps, c=dist_cutoff))
-            continue
+    # -- 2. greedy matching --------------------------------------------
+    if R:
+        r, c, d = np.concatenate(R), np.concatenate(C), np.concatenate(D)
+    else:
+        r, c, d = (np.zeros(0, dtype=int), np.zeros(0, dtype=int),
+                   np.zeros(0, dtype=float))
+    cost = d
+    if intensity_tie_window is not None and len(r):
+        dlnI = np.abs(np.log(np.maximum(cf.sum_intensity[idx1[r]], 1e-10)) -
+                      np.log(np.maximum(cf.sum_intensity[idx2[c]], 1e-10)))
+        # per reference peak: candidates within w of its closest candidate
+        # are tied; their cost is moved into [dmin, dmin + w) and ordered by
+        # intensity mismatch. Other candidates keep cost = distance (> dmin + w).
+        w = float(intensity_tie_window)
+        dmin = np.full(len(idx1), np.inf)
+        np.minimum.at(dmin, r, d)
+        tied = d <= dmin[r] + w
+        cost = np.where(tied, dmin[r] + w * dlnI / (1. + dlnI), d)
+    r1, c1 = _greedy_match(r, c, cost)
+    _print('  step 1-2 : {} pairs from {} candidates'.format(len(r1), len(r)))
 
-        _, local_rows, local_cols = _clean_dist_matrix(dij, verbose=False)
-        if len(local_rows) == 0:
-            _print('  step {i}/{n}  cutoff={c:.4f}  -> no unique matches'.format(
-                i=i+1, n=n_steps, c=dist_cutoff))
-            continue
-                
-        # -- tolerance filtering (strict filter_mode)
-        if filter_mode == 'strict':
-            tol_mask = _filter_pairs_physical(
-                            cf, cur_idx1[local_rows], cur_idx2[local_cols],
-                            pair_type, tol_eta, tol_logI,
-                            tol_ang_g, tol_dg_rel)
-            
-            wrong_om = _wrong_omegas(cf, idx1[local_rows], idx2[local_cols],
-                                 tol=1e-4)
-            tol_mask &= ~wrong_om
-
-            n_new = tol_mask.sum()
-            if n_new > 0:
-                local_rows = local_rows[tol_mask]
-                local_cols = local_cols[tol_mask]
-        else:
-            n_new = len(local_rows)
-        if n_new == 0:
-            _print('  step {i}/{n}  cutoff={c:.4f}  -> 0 pairs after filtering'.format(
-                i=i+1, n=n_steps, c=dist_cutoff))
-            continue
-
-        # -- map local indices into global cf indices
-        cf_idx1 = cur_idx1[local_rows]
-        cf_idx2 = cur_idx2[local_cols]
-        pos1    = np.searchsorted(idx1, cf_idx1)
-        pos2    = np.searchsorted(idx2, cf_idx2)
-
-        partner1[pos1] = cf_idx2
-        free1[pos1]    = False
-        free2[pos2]    = False
-
-        n_paired_so_far = (~free1).sum()
-        _print('  step {i}/{n}  cutoff={c:.4f}  -> +{new} pairs'.format(
-            i=i+1, n=n_steps, c=dist_cutoff, new=n_new))
-        _print(_progress_bar(n_paired_so_far, n_total))
-
-    # -- 3. Assemble output --------------------------------------------
-    _section('OUTPUT')
-
-    paired_mask = ~free1
-    n_pairs = paired_mask.sum()             
-    _print('Total pairs found : {} / {}'.format(n_pairs, n_total))
-    _print(_progress_bar(n_pairs, n_total))
-
-
-    # relaxed filter_mode: apply tolerance filters once after loop
-    tol_mask = _filter_pairs_physical(
-            cf, idx1[paired_mask], partner1[paired_mask],
-            pair_type, tol_eta, tol_logI, tol_ang_g, tol_dg_rel)
-        
-    wrong_om = _wrong_omegas(cf, idx1[paired_mask], partner1[paired_mask],
-                                 tol=1e-4)
-    tol_mask &= ~wrong_om
-        
-    n_pairs = tol_mask.sum()
-    idx1_paired = idx1[paired_mask][tol_mask]
-    idx2_paired = partner1[paired_mask][tol_mask]
-            
-    _print('Applying final tolerance filters')
-    _print('Total pairs after filtering : {} / {}'.format(n_pairs, n_total))
-    _print(_progress_bar(n_pairs, n_total))
-        
+    rows = np.concatenate([r0, r1])
+    cols = np.concatenate([c0, c1])
+    n_pairs = len(rows)
+    _print('  Total pairs : {} / {}  ({:.1f} s)'.format(
+        n_pairs, n_total, _perf_counter() - t_start))
     if n_pairs < 1:
         _print('  WARNING: No pairs found -- returning empty output.')
-        result = {'idx'      : np.array([], dtype=int),
-                  'pair_id'  : np.array([], dtype=int),
-                  'd_gv'     : np.array([], dtype=float)}
-        return result
+        return empty
 
-    local_ids   = np.arange(n_pairs)
+    idx1_paired = idx1[rows]
+    idx2_paired = idx2[cols]
+    dist = np.sqrt(((space1[rows] - space2[cols])**2).sum(axis=1))
+    d_gv, _, _ = _physical_pair_distance(cf, idx1_paired, idx2_paired, pair_type)
+
     # interleave [ref0, partner0, ref1, partner1, ...]
-    idx_out    = np.empty(2 * n_pairs, dtype=int)
-    pid_out    = np.empty(2 * n_pairs, dtype=int)
-    dgv_out    = np.empty(2 * n_pairs, dtype=float)
-    d_gv, _, _ = _physical_pair_distance(cf,idx1_paired,idx2_paired,pair_type)
-    
-    idx_out[0::2]    = idx1_paired;  idx_out[1::2]    = idx2_paired
-    pid_out[0::2]    = local_ids;    pid_out[1::2]    = local_ids
-    dgv_out[0::2]    = d_gv     ;    dgv_out[1::2]    = d_gv
-        
-    _print('\n{}\n'.format('-' * 50))
+    local_ids = np.arange(n_pairs)
+    idx_out  = np.empty(2 * n_pairs, dtype=int)
+    pid_out  = np.empty(2 * n_pairs, dtype=int)
+    dgv_out  = np.empty(2 * n_pairs, dtype=float)
+    dist_out = np.empty(2 * n_pairs, dtype=float)
+    idx_out[0::2]  = idx1_paired;  idx_out[1::2]  = idx2_paired
+    pid_out[0::2]  = local_ids;    pid_out[1::2]  = local_ids
+    dgv_out[0::2]  = d_gv;         dgv_out[1::2]  = d_gv
+    dist_out[0::2] = dist;         dist_out[1::2] = dist
 
-    result = {'idx'    : idx_out,
-              'pair_id': pid_out,
-              'd_gv'   : dgv_out}
-    
-    return result
+    return {'idx'    : idx_out,
+            'pair_id': pid_out,
+            'd_gv'   : dgv_out,
+            'dist'   : dist_out}
 
 
-def _worker_run_pairing(args):
+def _worker_match_pairs(args):
     """ Module-level worker function for parallelised chunk pairing """
-    pid, idx1, idx2, pair_type, filter_mode, \
-        tol_eta, tol_logI, tol_ang_g, tol_dg_rel, n_steps, t_max, verbose = args
-    
-    out = _run_pairing(
-        _shared_cf,
-        idx1, idx2,
-        pair_type=pair_type,
-        filter_mode=filter_mode,
-        tol_eta=tol_eta,
-        tol_logI=tol_logI,
-        tol_ang_g=tol_ang_g,
-        tol_dg_rel=tol_dg_rel,
-        n_steps=n_steps,
-        t_max=t_max,
-        verbose=verbose)
+    pid, idx1, idx2, pair_type, kwargs = args
+    out = match_pairs(_shared_cf, idx1, idx2, pair_type=pair_type, **kwargs)
     return pid, out
 
 def _worker_initializer():

@@ -208,21 +208,34 @@ def test_chunks(sim, folder, pair_type, chunk_type):
     npos = n_possible(cf, pair_type)
     print(pair_type, chunk_type, good, wrong, npos // 2)
     assert wrong == 0
+    if pair_type == 'omega':
+        # same chord seen from both sides: dty2 = 2 y0 - dty1 (y0 = 0)
+        i1, i2 = fp.get_pairs(cf, pair_type)
+        assert np.all(np.abs(cf.dty[i1] + cf.dty[i2]) < YSTEP / 2)
     assert good > 0.85 * npos / 2
 
 
-def test_clean_dist_matrix():
-    # (row, col, dist): col 0 -> row 1 (closer); col 2 tie -> row 2 (lower
-    # row), then row 2 prefers col 3; row 3 is left unmatched; a zero
-    # distance is a match.
+def test_greedy_match():
+    # edges by increasing distance: (4,4) (1,0) (2,3) accepted; (0,0) and
+    # (2,2) rejected (peaks taken); (3,2) then (0,1) accepted.
     entries = [(0, 0, 1.0), (1, 0, 0.5), (0, 1, 2.0), (2, 2, 1.0),
                (3, 2, 1.0), (2, 3, 0.5), (4, 4, 0.0)]
     r, c, d = [np.array(x) for x in zip(*entries)]
-    dij = fp.csr_matrix((d, (r, c)), shape=(5, 5))
-    dists, rows, cols = fp._clean_dist_matrix(dij, verbose=False)
-    assert rows.tolist() == [0, 1, 2, 4]
-    assert cols.tolist() == [1, 0, 3, 4]
-    assert dists.tolist() == [2.0, 0.5, 0.5, 0.0]
+    rows, cols = fp._greedy_match(r, c, d)
+    assert sorted(zip(rows.tolist(), cols.tolist())) == \
+        [(0, 1), (1, 0), (2, 3), (3, 2), (4, 4)]
+    # same result as the sequential loop, with many ties
+    rng = np.random.RandomState(0)
+    for _ in range(20):
+        e = np.unique(rng.randint(0, 200, (1500, 2)), axis=0)
+        r, c = e[:, 0], e[:, 1]
+        d = rng.randint(0, 30, len(r)).astype(float)
+        used_r, used_c, ref = set(), set(), set()
+        for i in np.lexsort((c, r, d)):
+            if r[i] not in used_r and c[i] not in used_c:
+                used_r.add(r[i]); used_c.add(c[i]); ref.add((r[i], c[i]))
+        rows, cols = fp._greedy_match(r, c, d)
+        assert set(zip(rows, cols)) == ref
 
 
 LOCATE = {'omega': fp.locate_omega_pairs,
