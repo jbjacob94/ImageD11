@@ -700,39 +700,53 @@ class FriedelPairIndexer:
     ----------
     cf          : ImageD11 columnfile 
     ds          : ImageD11.sinograms.dataset object
-    tol_gv      : float -- g-vector tolerance
-    tol_eta     : float -- eta angle tolerance (degrees)
+    tol_gv      : ignored, kept for backward compatibility (see tol_ang_g, tol_dg_rel)
+    tol_eta     : float -- eta angle tolerance (degrees). Also sets the margin
+                  around eta = 0 / 180 deg where the sign of eta is not trusted.
     tol_logI    : float -- log10(intensity) tolerance (np.inf to ignore)
-    weights     : dict | None -- User-defined weights for scaling search-space dimensions (Optional)
+    weights     : ignored, kept for backward compatibility. The search space
+                  is scaled by the tolerances (see _search_space).
     n_steps     : int -- number of distance increments in iterative KDTree search
+    tol_ang_g   : float -- angle between g1 and the expected mate direction (degrees)
+    tol_dg_rel  : float -- relative difference of g-vector norms, |ln|g1| - ln|g2||.
+                  For an omega pair from a source at distance dx from the rotation
+                  axis, along the beam, the parallax gives
+                  d|g|/|g| ~ 2 (dx/L) cos^2(theta) cos(2theta) ~ 2 dx/L
+                  (L: sample-detector distance). tol_dg_rel ~ 2 dx_max / L thus
+                  accepts sources up to dx_max anywhere in the sample, at any 2theta.
     PeakSubsets : PeakSubsets object | None -- paired subsets for friedel pair search by chunks
     """
 
     def __init__(self, cf, ds,
-                 tol_gv=0.02, tol_eta=0.5, tol_logI=np.inf,
-                 weights=None, n_steps=5):
+                 tol_gv=None, tol_eta=0.5, tol_logI=np.inf,
+                 weights=None, n_steps=5, tol_ang_g=1.0, tol_dg_rel=0.01):
 
         self.cf      = cf
         self.ds      = ds
-        self.tol_gv  = tol_gv
         self.tol_eta = tol_eta
         self.tol_logI = tol_logI
-        self.weights  = weights
+        self.tol_ang_g = tol_ang_g
+        self.tol_dg_rel = tol_dg_rel
         self.n_steps  = n_steps
         self.PeakSubsets = None   # filled by set_peak_subsets()
         self.outputs     = []     # filled by run_pairing() / match_*_pairs()
         self.logger = logging.getLogger(__name__ + '.FriedelPairIndexer')
         self.logger.setLevel(logging.INFO)
+        if weights is not None or tol_gv is not None:
+            self.logger.warning('tol_gv and weights are ignored: use tol_ang_g, '
+                                'tol_dg_rel and tol_eta')
 
     def __repr__(self):
         return (
             'FriedelPairIndexer('
             'cf: {cf_rows} peaks, '
-            'tol_gv={tol_gv}, tol_eta={tol_eta}, tol_logI={tol_logI}, '
+            'tol_ang_g={tol_ang_g}, tol_dg_rel={tol_dg_rel}, '
+            'tol_eta={tol_eta}, tol_logI={tol_logI}, '
             'n_steps={n_steps}, '
             'outputs={n_out} chunk(s))'.format(
                 cf_rows=self.cf.nrows if self.cf is not None else None,
-                tol_gv=self.tol_gv,
+                tol_ang_g=self.tol_ang_g,
+                tol_dg_rel=self.tol_dg_rel,
                 tol_eta=self.tol_eta,
                 tol_logI=self.tol_logI,
                 n_steps=self.n_steps,
@@ -811,36 +825,11 @@ class FriedelPairIndexer:
 
         self.cf.addcolumn(np.full(self.cf.nrows, -1, dtype=int), pair_type+'_pair_id')
         
-        # -- 2. Search-space calibration -----------------------------
-        self.logger.info('--- SEARCH SPACE CALIBRATION [pilot pairing] ---')
-
-        # initial dist_max from tol params
-        dist_max = _physical_to_normalised_cutoff(
-            self.tol_gv, self.tol_eta, self.tol_logI, self.weights)
-        
-        # optimal weights for rescaling
-        _, rescaling_wts = self.estimate_search_scales(
-            idx1, idx2, 0.2 * dist_max, pair_type=pair_type)
-        
-        _w = {'gx': 1., 'gy': 1., 'gz': 1., 'eta': 1., 'I': 1.}
-        if self.weights is not None:
-            _w.update(self.weights)
-            
-        weights_eff = {k: _w[k] * rescaling_wts[k] for k in _w}
-        # updated dist_max
-        dist_max = _physical_to_normalised_cutoff(
-                    self.tol_gv, self.tol_eta, self.tol_logI, weights_eff)
-
-        self.logger.info('  Effective weights  : %s',
-            {k: '{:.3f}'.format(v) for k, v in weights_eff.items()})
-        self.logger.info('  Rescaled dist_max : %.4f', dist_max)
-
-        # -- 3. pair matching ----------------------------------------
+        # -- 2. pair matching ----------------------------------------
         verbose = self.logger.getEffectiveLevel() < 30
         self.run_pairing(idx1, idx2,
                          pair_type   = pair_type,
                          filter_mode = filter_mode,
-                         weights     = weights_eff,
                          t_max = timeout)
         
         self.merge_outputs(pair_type     = pair_type,
@@ -902,48 +891,11 @@ class FriedelPairIndexer:
         self.reset_outputs(pair_type+'_pair_id')
 
         pairs_list, valid_pairs, LUT = self.initialize_peaksubsets(chunk_type, n_eta_bins, reset_psub)
-        Psub  = self.PeakSubsets
         n_valid = valid_pairs.sum()
 
-        dist_max = _physical_to_normalised_cutoff(
-            self.tol_gv, self.tol_eta, self.tol_logI, self.weights)
-        
         self.logger.info('  %d pairs of subsets, %d valid', len(pairs_list), n_valid)
 
-        # -- 2. Search-space calibration --------------------------------------
-        self.logger.info('--- SEARCH SPACE CALIBRATION [pilot pairing] ---')
-
-        # a frame pair can hold a single peak: calibrate frames on a pair of scans
-        pilot_chunk = 'scans' if chunk_type == 'frames' else chunk_type
-        pilot_valid = getattr(Psub, 'valid_' + pilot_chunk + '_subsets')
-
-        # pick the first valid pair: for 'scans' with an odd number of dty bins
-        # this is the central scan (y0, y0); for eta bins it is eta = -180 deg
-        s0 = 0
-        while not pilot_valid[s0]:
-            s0 += 1
-        idx1_pilot, idx2_pilot = Psub.select_pair(s0, pilot_chunk, return_as='idx')
-
-        # find weight factors for optimal rescaling
-        try:
-            _, rescaling_wts = self.estimate_search_scales(
-                idx1_pilot, idx2_pilot, 0.5 * dist_max, pair_type=pair_type)
-        except RuntimeError:
-            rescaling_wts = {'gx': 1., 'gy': 1., 'gz': 1., 'eta': 1., 'I': 1.}
-            
-        # combine user weights with auto-rescaling
-        _w = {'gx': 1., 'gy': 1., 'gz': 1., 'eta': 1., 'I': 1.}
-        if self.weights is not None:
-            _w.update(self.weights)
-        weights_eff = {k: _w[k] * rescaling_wts[k] for k in _w}
-        dist_max    = _physical_to_normalised_cutoff(
-            self.tol_gv, self.tol_eta, self.tol_logI, weights_eff)
-
-        self.logger.info('  Effective weights : %s',
-            {k: '{:.3f}'.format(v) for k, v in weights_eff.items()})
-        self.logger.info('  Rescaled dist_max : %.4f', dist_max)
-
-        #- - 3. Friedel pair matching (parallelize across chunks) ----------------
+        #- - 2. Friedel pair matching (parallelize across chunks) ----------------
         self.logger.info('--- FRIEDEL PAIR MATCHING ---')
 
         # Resolve number of workers
@@ -985,8 +937,8 @@ class FriedelPairIndexer:
                 pid, idx1, idx2,
                 pair_type,
                 filter_mode,
-                weights_eff,
-                self.tol_gv, self.tol_eta, self.tol_logI,
+                self.tol_eta, self.tol_logI,
+                self.tol_ang_g, self.tol_dg_rel,
                 self.n_steps, timeout, verbose,
             ))
 
@@ -1258,81 +1210,9 @@ class FriedelPairIndexer:
 
 
         
-    def estimate_search_scales(self, idx1, idx2, dist_cutoff, pair_type='omega'):
-        """
-        Pilot pairing on a small subset to estimate typical pair distances
-        along each search-space dimension and derive normalised weights.
-
-        Parameters
-        ----------
-        idx1, idx2   : index arrays into self.cf (reference / partner subset)
-        dist_cutoff  : float -- initial normalised cutoff for the pilot KDTree
-        pair_type    : 'omega', 'eta' or 'horizontal'
-
-        Returns
-        -------
-        scales       : (5,) array of median distances per dimension
-        weights_dict : dict of normalised weights keyed by dimension name
-        """
-        self.logger.debug('pilot search: searching pairs within %.4f'
-                  ' dist tolerance radius', dist_cutoff)
-        
-        cf = self.cf
-        s1, _ = _search_space(cf, idx1, weights=None)
-        s2, _ = _search_space(cf, idx2, weights=None, flip=pair_type)
-
-        # iterative KDTree search -- widen dist_cutoff in steps until enough pairs are found
-        n_total   = min(len(idx1), len(idx2))
-        min_pairs = int(0.5 * n_total) if n_total < 2000 else 1000
-        step_size = dist_cutoff / 10
-
-        dists = rows = cols = np.array([])
-        for i in range(1, 11):
-            cutoff_i = step_size * i
-            dij = _compute_dist_matrix(s1, s2, cutoff_i)
-            dists, rows, cols = _clean_dist_matrix(dij, verbose=False)
-            self.logger.info('  pilot search: cutoff=%.4f  pairs found: %d',
-                cutoff_i, len(rows))
-            if len(rows) >= min_pairs:
-                break
-
-        if len(rows) < min_pairs:
-            raise RuntimeError(
-                'Only {found} pilot pairs found after 10 iterations '
-                '(cutoff={cutoff:.4f}, threshold={thr}). '
-                'Check peak overlap between the two frames, or increase '
-                'dist_cutoff.'.format(
-                    found=len(rows), cutoff=dist_cutoff, thr=min_pairs))
-        
-        # per-dimension residuals
-        d_gv, d_eta, d_logI = _physical_pair_distance( cf, idx1[rows], idx2[cols], pair_type)
-
-        # scale factors: median absolute deviation -- robust to outliers
-        d_gv_med  = np.nanmedian(d_gv)
-        d_eta_med = np.nanmedian(d_eta)
-        d_logI_med = np.nanmedian(d_logI)
-
-        scales = np.array([d_gv_med, d_gv_med, d_gv_med, d_eta_med, d_logI_med])
-        scales = np.where(scales < 1e-3 * np.median(scales), np.inf, scales) # near zero -> inf 
-        d_eucl = np.linalg.norm(scales[np.isfinite(scales)])
-
-        weights     = 1.0 / scales
-        weights    /= weights.max()
-        keys        = 'gx,gy,gz,eta,I'.split(',')
-        weights_dict = {k: w for k, w in zip(keys, weights)}
-
-        self.logger.info('Typical (median) pair distances in non-weighted search space:')
-        self.logger.info('  gvecs: %.4f', d_gv_med)
-        self.logger.info('  eta:   %.4f deg', d_eta_med)
-        self.logger.info('  logI:  %.4f', d_logI_med)
-        self.logger.info('  Euclidean dist: %.4f', d_eucl)
-        return scales, weights_dict
-        
-
     def run_pairing(self, idx1, idx2,
                     pair_type='omega',
                     filter_mode = 'strict',
-                    weights=None,
                     t_max = 120):
         """ class-level launcher for _run_pairing"""
 
@@ -1341,10 +1221,10 @@ class FriedelPairIndexer:
         results =  _run_pairing(self.cf, idx1, idx2,
                                 pair_type   = pair_type,
                                 filter_mode = filter_mode,
-                                weights     = weights,
-                                tol_gv      = self.tol_gv,
                                 tol_eta     = self.tol_eta,
                                 tol_logI    = self.tol_logI,
+                                tol_ang_g   = self.tol_ang_g,
+                                tol_dg_rel  = self.tol_dg_rel,
                                 n_steps     = self.n_steps,
                                 verbose     = verbose,
                                 t_max       = t_max)
@@ -1488,52 +1368,57 @@ class FriedelPairIndexer:
 def _wrap_eta(eta):
     return (eta + 180.0) % 360.0 - 180.0    # maps to (-180, 180]
 
-def _search_space(cf, idx, weights=None, flip=None):
+def _search_space(cf, idx, tol_ang_g, tol_dg_rel, tol_eta, flip=None):
     """
-    Builds the 5D search space (gx, gy, gz, eta, logI) for friedel pairs.
-    User weights allow fine-tuning contributions per dimension. 
+    Builds the search space for friedel pairs: g-vector direction, g-vector
+    norm and sign of eta, each scaled by its tolerance.
+
+    Columns (N, 5):
+      0-2 : unit vector g/|g|, divided by the chord 2*sin(tol_ang_g/2).
+            The chord between unit vectors at angle a is 2*sin(a/2), so a
+            mate within tol_ang_g is within 1 on these three axes.
+      3   : ln|g| / tol_dg_rel (relative difference of norms)
+      4   : clip(sin(eta) / tol_eta[rad], -1, 1). Discriminates the sign of
+            eta: the omega-mate and the eta-mate of a peak have the same g and
+            differ only by this sign. A mate within tol_eta of the expected eta
+            is within 1 on this axis; a mate of the wrong sign is at 2, except
+            within tol_eta of eta = 0 / 180 deg where the sign is unstable.
+    A mate within all three tolerances is therefore within sqrt(3) of the
+    reference peak. Intensity is not used.
 
     Parameters
     ----------
-    idx     : index array into cf
-    weights : dict, optional keys 'gx','gy','gz','eta','I'  (default all 1.0)
-              user-defined scaling factors for search dimensions
-              > 1 increase importance, < 1 decrease it, ~0 mutes it
-
-    flip    : None | 'omega' | 'eta' | 'horizontal'.
-              Flip partner space for omega, eta or horizontal pairs search
+    idx       : index array into cf
+    tol_ang_g : float -- angle between g-vectors (degrees)
+    tol_dg_rel : float -- relative difference of g-vector norms
+    tol_eta   : float -- eta tolerance (degrees)
+    flip      : None | 'omega' | 'eta' | 'horizontal'.
+                Flip partner space for omega, eta or horizontal pairs search
     Returns
     -------
-    space   : (N, 5) search space rescaled according to input weights
-    weights : rescaling weights dict
+    space   : (N, 5) array
     """
-    _w = {'gx': 1., 'gy': 1., 'gz': 1., 'eta': 1., 'I': 1.}
-    if weights is not None:
-        _w.update(weights)
-
-    gx  = cf.gx[idx]
-    gy  = cf.gy[idx]
-    gz  = cf.gz[idx]
+    g   = np.column_stack([cf.gx[idx], cf.gy[idx], cf.gz[idx]])
     eta = cf.eta[idx]
-    logI = np.log10(np.maximum(cf.sum_intensity[idx], 1e-10))
 
     if flip == 'omega':
-        gx, gy, gz = -gx, -gy, -gz
+        g   = -g
         eta = _wrap_eta(180.0 - eta)
     elif flip == 'eta':
-        gx, gy, gz = -gx, -gy, -gz
+        g   = -g
         eta = _wrap_eta(180.0 + eta)
     elif flip == 'horizontal':
         eta = _wrap_eta(-eta)
 
-    space = np.column_stack([
-        gx   * _w['gx'],
-        gy   * _w['gy'],
-        gz   * _w['gz'],
-        eta  * _w['eta'],
-        logI * _w['I']])
+    gnorm = np.sqrt((g * g).sum(axis=1))
+    chord = 2. * np.sin(np.radians(tol_ang_g) / 2.)
+    sign_eta = np.clip(np.sin(np.radians(eta)) / np.radians(tol_eta), -1., 1.)
 
-    return space, _w
+    space = np.column_stack([
+        g / np.maximum(gnorm, 1e-12)[:, None] / chord,
+        np.log(np.maximum(gnorm, 1e-12)) / tol_dg_rel,
+        sign_eta])
+    return space
 
 # slow whith large dist_cutoff
 #def _compute_dist_matrix__(space_ref, space_partner, dist_cutoff):
@@ -1633,13 +1518,31 @@ def _physical_pair_distance(cf, idx1, idx2, pair_type='omega'):
     
     return d_gvec, d_eta, d_logI
 
-def _filter_pairs_physical(cf, idx1, idx2, pair_type, tol_gvec=0.05, tol_eta=1.0, tol_logI=1.0):
+def _gvec_angle_and_dnorm(cf, idx1, idx2, pair_type='omega'):
+    """
+    Angle (degrees) between g1 and the expected mate direction (-g2, or g2 for
+    horizontal pairs), and relative difference of g-vector norms |ln|g1| - ln|g2||.
+    """
+    s = 1 if pair_type == 'horizontal' else -1
+    g1 = np.column_stack([cf.gx[idx1], cf.gy[idx1], cf.gz[idx1]])
+    g2 = s * np.column_stack([cf.gx[idx2], cf.gy[idx2], cf.gz[idx2]])
+    n1 = np.sqrt((g1 * g1).sum(axis=1))
+    n2 = np.sqrt((g2 * g2).sum(axis=1))
+    cosa = (g1 * g2).sum(axis=1) / np.maximum(n1 * n2, 1e-24)
+    angle = np.degrees(np.arccos(np.clip(cosa, -1., 1.)))
+    d_rel = np.abs(np.log(np.maximum(n1, 1e-12) / np.maximum(n2, 1e-12)))
+    return angle, d_rel
+
+def _filter_pairs_physical(cf, idx1, idx2, pair_type, tol_eta=1.0,
+                           tol_logI=1.0, tol_ang_g=1.0, tol_dg_rel=0.01):
     """
     Filter matched pairs using physical tolerances.
     Return bool mask on idx1,idx2 for pairs that pass all tolerances
     """
-    d_gvec, d_eta, d_logI = _physical_pair_distance(cf, idx1, idx2, pair_type)
-    mask = (d_gvec < tol_gvec) & (d_eta < tol_eta) & (d_logI < tol_logI)
+    _, d_eta, d_logI = _physical_pair_distance(cf, idx1, idx2, pair_type)
+    angle, d_rel = _gvec_angle_and_dnorm(cf, idx1, idx2, pair_type)
+    mask = (d_eta < tol_eta) & (d_logI < tol_logI)
+    mask &= (angle < tol_ang_g) & (d_rel < tol_dg_rel)
     return mask
 
 def _wrong_omegas(cf, idx1, idx2, tol=1e-4):
@@ -1648,36 +1551,13 @@ def _wrong_omegas(cf, idx1, idx2, tol=1e-4):
     wrong =  np.abs(_wrap_eta(diff)) < tol
     return wrong
 
-def _physical_to_normalised_cutoff(tol_gvec, tol_eta, tol_logI, weights=None):
-    """
-    Convert physical tolerances to a normalised dist_cutoff for KDTree
-    search in the rescaled search space.
-
-    Returns
-    -------
-    dist_max : float -- normalised cutoff for KDTree
-    """
-    _w = {'gx': 1., 'gy': 1., 'gz': 1., 'eta': 1., 'I': 1.}
-    if weights is not None:
-        _w.update(weights)
-    # normalised tolerance per dimension
-    tol_gvec_n = tol_gvec * _w['gx']
-    tol_eta_n  = tol_eta  * _w['eta']
-    tol_logI_n = tol_logI * _w['I']
-
-    # L2 norm of per-dimension tolerances, ignoring inf (muted dimensions)
-    components = np.array([tol_gvec_n, tol_gvec_n, tol_gvec_n, tol_eta_n, tol_logI_n])
-    components = components[np.isfinite(components)]
-    dist_max   = np.sqrt(np.sum(components**2))
-    return dist_max
-
 def _run_pairing(cf, idx1, idx2,
                  pair_type='omega',
                  filter_mode='relaxed',
-                 weights=None,
-                 tol_gv=0.05,
                  tol_eta=0.5,
                  tol_logI=np.inf,
+                 tol_ang_g=1.0,
+                 tol_dg_rel=0.01,
                  n_steps=5,
                  t_max = 120,
                  verbose=True):
@@ -1690,11 +1570,10 @@ def _run_pairing(cf, idx1, idx2,
     cf          : ImageD11 columnfile (read-only)
     idx1, idx2  : int arrays -- indices into cf defining the two subsets
     pair_type   : 'omega', 'eta' or 'horizontal'
-    weights     : dict | None -- search-space dimension weights,
-                  keys: 'gx', 'gy', 'gz', 'eta', 'I'
-    tol_gv      : float -- g-vector tolerance (Angstrom^-1)
     tol_eta     : float -- eta angle tolerance (degrees)
     tol_logI    : float -- log10(intensity) tolerance (np.inf to ignore)
+    tol_ang_g   : float -- angle between g1 and the expected mate direction (degrees)
+    tol_dg_rel  : float -- relative difference of g-vector norms (see FriedelPairIndexer)
     n_steps     : int   -- number of distance increments in iterative search
     t_max       : max execution time (seconds) -- stop early if exceeded
     verbose     : bool
@@ -1710,8 +1589,6 @@ def _run_pairing(cf, idx1, idx2,
                  idx     : (2*N,), interleaved pairs indices [r0,p0,r1,p1,...]
                  pair_id : (2*N,), unique pair identifier
     """
-    _w     = weights if weights is not None else weights
-
     def _print(msg):
         if verbose:
             print(msg)
@@ -1735,13 +1612,13 @@ def _run_pairing(cf, idx1, idx2,
     free1    = np.ones(len(idx1), dtype=bool)
     free2    = np.ones(len(idx2), dtype=bool)
     partner1 = np.full(len(idx1), -1, dtype=int)
-    dist_max = _physical_to_normalised_cutoff(tol_gv, tol_eta, tol_logI, _w)
+    dist_max = np.sqrt(3.)   # corner of the unit tolerance box, see _search_space
     dist_steps = np.linspace(dist_max / n_steps, dist_max, n_steps)
     n_total    = min(len(idx1), len(idx2))
         
     _print('  Subsets    : {} + {} peaks'.format(len(idx1), len(idx2)))
-    _print('  Tolerances : gv={}  eta={} deg  logI={}'.format(
-            tol_gv, tol_eta, tol_logI))
+    _print('  Tolerances : angle={} deg  dg_rel={}  eta={} deg  logI={}'.format(
+            tol_ang_g, tol_dg_rel, tol_eta, tol_logI))
     _print('  dist_max   : {:.4f}  ({} steps)'.format(dist_max, n_steps))
 
     # -- 2. Iterative matching -----------------------------------------
@@ -1759,7 +1636,7 @@ def _run_pairing(cf, idx1, idx2,
             logger.warning(
                 '_run_pairing timed out after %.1f s at step %d/%d '
                 '(cutoff=%.4f). Returning %d pairs matched so far. '
-                'Consider tightening tolerances or adjusting weights.',
+                'Consider tightening tolerances.',
                 elapsed, i + 1, n_steps, dist_cutoff, (~free1).sum())
             break
         
@@ -1772,8 +1649,9 @@ def _run_pairing(cf, idx1, idx2,
         cur_idx2 = idx2[free2]
 
          # -- search space construction -----
-        space_1, _ = _search_space(cf, cur_idx1, _w)
-        space_2, _ = _search_space(cf, cur_idx2, _w, flip=pair_type)
+        space_1 = _search_space(cf, cur_idx1, tol_ang_g, tol_dg_rel, tol_eta)
+        space_2 = _search_space(cf, cur_idx2, tol_ang_g, tol_dg_rel, tol_eta,
+                                flip=pair_type)
 
         # -- KDTree distance matrix
         dij = _compute_dist_matrix(space_1, space_2, dist_cutoff)
@@ -1792,7 +1670,8 @@ def _run_pairing(cf, idx1, idx2,
         if filter_mode == 'strict':
             tol_mask = _filter_pairs_physical(
                             cf, cur_idx1[local_rows], cur_idx2[local_cols],
-                            pair_type, tol_gv, tol_eta, tol_logI)
+                            pair_type, tol_eta, tol_logI,
+                            tol_ang_g, tol_dg_rel)
             
             wrong_om = _wrong_omegas(cf, idx1[local_rows], idx2[local_cols],
                                  tol=1e-4)
@@ -1836,7 +1715,7 @@ def _run_pairing(cf, idx1, idx2,
     # relaxed filter_mode: apply tolerance filters once after loop
     tol_mask = _filter_pairs_physical(
             cf, idx1[paired_mask], partner1[paired_mask],
-            pair_type, tol_gv, tol_eta, tol_logI)
+            pair_type, tol_eta, tol_logI, tol_ang_g, tol_dg_rel)
         
     wrong_om = _wrong_omegas(cf, idx1[paired_mask], partner1[paired_mask],
                                  tol=1e-4)
@@ -1879,18 +1758,18 @@ def _run_pairing(cf, idx1, idx2,
 
 def _worker_run_pairing(args):
     """ Module-level worker function for parallelised chunk pairing """
-    pid, idx1, idx2, pair_type, filter_mode, weights, \
-        tol_gv, tol_eta, tol_logI, n_steps, t_max, verbose = args
+    pid, idx1, idx2, pair_type, filter_mode, \
+        tol_eta, tol_logI, tol_ang_g, tol_dg_rel, n_steps, t_max, verbose = args
     
     out = _run_pairing(
         _shared_cf,
         idx1, idx2,
         pair_type=pair_type,
         filter_mode=filter_mode,
-        weights=weights,
-        tol_gv=tol_gv,
         tol_eta=tol_eta,
         tol_logI=tol_logI,
+        tol_ang_g=tol_ang_g,
+        tol_dg_rel=tol_dg_rel,
         n_steps=n_steps,
         t_max=t_max,
         verbose=verbose)
