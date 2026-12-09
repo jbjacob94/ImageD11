@@ -18,20 +18,25 @@ Usage -- submit to slurm:
  
 Pairing options JSON keys (all optional -- defaults shown):
     # tolerances
-    tol_gv             : 0.05
+    tol_ang_g          : 1.0           (deg, angle between g1 and the mate direction)
+    tol_dg_rel         : 0.01          (relative |g| difference, ~ 2 dx_max / L)
     tol_eta            : 0.2
     tol_logI           : null          (null -> np.inf)
-    weights            : {"gx":1,"gy":1,"gz":1,"eta":1,"I":1}
+    tol_omega          : null          (deg, deviation from the expected omega
+                                        of the mate; null -> np.inf)
     # pairing strategy
     pair_type          : "all"         ("omega" | "eta" | "horizontal" | "all"
                                         or a list, e.g. ["omega"])
-    filter_mode        : "relaxed"
     n_eta_bins         : 360
     drop_unpaired      : false
     extended_bin_search: false
     n_workers          : -1            -1 -> all availables
-    timeout            : 120
-    n_steps            : 25
+    k_neighbours       : 8             (max candidates per peak)
+    intensity_tie_window: null         (null: off; float w: candidates whose
+                                        distance is within w of the closest
+                                        candidate (1 = one tolerance) are
+                                        ranked by intensity ratio)
+    timeout            : 120           (s, time limit per chunk; null: none)
     # slurm / cluster options
     slurm_partition    : "nice"
     slurm_mem_G        : 64
@@ -77,20 +82,20 @@ class Options:
  
     def __init__(self):
         # -- tolerances ------------------------------------------------
-        self.tol_gv              = 0.05
+        self.tol_ang_g           = 1.0
+        self.tol_dg_rel          = 0.01
         self.tol_eta             = 0.2
         self.tol_logI            = None    # None -> np.inf at runtime
-        self.weights             = {'gx': 1., 'gy': 1., 'gz': 1.,
-                                    'eta': 1., 'I': 1.}
+        self.tol_omega           = None    # None -> np.inf at runtime
         # -- pairing strategy ------------------------------------------
         self.pair_type           = 'all'   # 'omega' | 'eta' | 'horizontal' | 'all' | list
-        self.filter_mode         = 'relaxed'
         self.n_eta_bins          = 360
         self.drop_unpaired       = False
         self.extended_bin_search = False
         self.n_workers           = -1
-        self.timeout             = 120
-        self.n_steps             = 25
+        self.k_neighbours        = 8
+        self.intensity_tie_window = None
+        self.timeout             = 120     # None -> no time limit
         # -- slurm / cluster -------------------------------------------
         self.slurm_partition     = 'nice'
         self.slurm_mem_G         = 64
@@ -103,6 +108,12 @@ class Options:
     def tol_logI_value(self):
         """Return np.inf when tol_logI is None (JSON cannot store inf)."""
         return np.inf if self.tol_logI is None else float(self.tol_logI)
+
+    @property
+    def tol_omega_value(self):
+        """Return np.inf when tol_omega is None (JSON cannot store inf)."""
+        tol = getattr(self, 'tol_omega', None)
+        return np.inf if tol is None else float(tol)
  
     def to_dict(self):
         return {k: v for k, v in self.__dict__.items()}
@@ -363,20 +374,19 @@ def _run_pair_type(pair_type, FPIndexer, opts, cf, ds,
         cf_paired = FPIndexer.match_friedel_pairs_by_chunks(
             chunk_type=chunk_type,
             extended_bin_search=opts.extended_bin_search,
-            filter_mode=opts.filter_mode,
             drop_unpaired=opts.drop_unpaired,
             reset_psub=False,
             doplot=False,
             n_workers=opts.n_workers,
-            timeout=opts.timeout)
+            timeout=getattr(opts, 'timeout', 120))
  
     else:
         # -- global pairing --------------------------------------------
         cf_paired = FPIndexer.match_friedel_pairs(
             pair_type=pair_type,
             drop_unpaired=opts.drop_unpaired,
-            filter_mode=opts.filter_mode,
-            doplot=False)
+            doplot=False,
+            timeout=getattr(opts, 'timeout', 120))
  
     # -- pair distance plot --------------------------------------------
     try:
@@ -485,11 +495,13 @@ def match_friedel_pairs_pipeline(dsfile,
         # -- initialise FriedelPairIndexer -----------------------------
         FPIndexer = fp.FriedelPairIndexer(
             cf, ds,
-            tol_gv   = opts.tol_gv,
             tol_eta  = opts.tol_eta,
             tol_logI = opts.tol_logI_value,
-            weights  = opts.weights,
-            n_steps  = opts.n_steps)
+            tol_omega = opts.tol_omega_value,
+            k_neighbours = getattr(opts, 'k_neighbours', 8),
+            intensity_tie_window = getattr(opts, 'intensity_tie_window', None),
+            tol_ang_g  = opts.tol_ang_g,
+            tol_dg_rel = opts.tol_dg_rel)
  
         # -- run pairing for requested pair_type(s) --------------------
         if opts.pair_type == 'all':

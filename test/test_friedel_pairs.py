@@ -56,7 +56,8 @@ def simulate_cf2d(seed=42, ngrains=5, a=4.05, dsmax=1.6):
     rng = np.random.RandomState(seed)
     hkl = _fcc_hkls(dsmax, a)
     cols = {k: [] for k in ('sc', 'fc', 'omega', 'dty', 'sum_intensity',
-                            'h', 'k', 'l', 'grain', 'eta_true')}
+                            'h', 'k', 'l', 'grain', 'eta_true',
+                            'sx_true', 'sy_true')}
     ygrid = (np.arange(NY) - NY // 2) * YSTEP
     for gid in range(ngrains):
         U = np.linalg.qr(rng.normal(size=(3, 3)))[0]
@@ -99,6 +100,8 @@ def simulate_cf2d(seed=42, ngrains=5, a=4.05, dsmax=1.6):
                 for j, c in enumerate('hkl'):
                     cols[c].append(hkl[j][ok][inb])
                 cols['grain'].append(np.full(n, gid))
+                cols['sx_true'].append(np.full(n, sx))
+                cols['sy_true'].append(np.full(n, sy))
                 cols['eta_true'].append(eta[ok][inb])
     d = {k: np.concatenate(v) for k, v in cols.items()}
     on = (d['sc'] > 0) & (d['sc'] < 2048) & (d['fc'] > 0) & (d['fc'] < 2048)
@@ -205,18 +208,57 @@ def test_chunks(sim, folder, pair_type, chunk_type):
     npos = n_possible(cf, pair_type)
     print(pair_type, chunk_type, good, wrong, npos // 2)
     assert wrong == 0
+    if pair_type == 'omega':
+        # same chord seen from both sides: dty2 = 2 y0 - dty1 (y0 = 0)
+        i1, i2 = fp.get_pairs(cf, pair_type)
+        assert np.all(np.abs(cf.dty[i1] + cf.dty[i2]) < YSTEP / 2)
     assert good > 0.85 * npos / 2
 
 
-def test_clean_dist_matrix():
-    # (row, col, dist): col 0 -> row 1 (closer); col 2 tie -> row 2 (lower
-    # row), then row 2 prefers col 3; row 3 is left unmatched; a zero
-    # distance is a match.
+def test_greedy_match():
+    # edges by increasing distance: (4,4) (1,0) (2,3) accepted; (0,0) and
+    # (2,2) rejected (peaks taken); (3,2) then (0,1) accepted.
     entries = [(0, 0, 1.0), (1, 0, 0.5), (0, 1, 2.0), (2, 2, 1.0),
                (3, 2, 1.0), (2, 3, 0.5), (4, 4, 0.0)]
     r, c, d = [np.array(x) for x in zip(*entries)]
-    dij = fp.csr_matrix((d, (r, c)), shape=(5, 5))
-    dists, rows, cols = fp._clean_dist_matrix(dij, verbose=False)
-    assert rows.tolist() == [0, 1, 2, 4]
-    assert cols.tolist() == [1, 0, 3, 4]
-    assert dists.tolist() == [2.0, 0.5, 0.5, 0.0]
+    rows, cols = fp._greedy_match(r, c, d)
+    assert sorted(zip(rows.tolist(), cols.tolist())) == \
+        [(0, 1), (1, 0), (2, 3), (3, 2), (4, 4)]
+    # same result as the sequential loop, with many ties
+    rng = np.random.RandomState(0)
+    for _ in range(20):
+        e = np.unique(rng.randint(0, 200, (1500, 2)), axis=0)
+        r, c = e[:, 0], e[:, 1]
+        d = rng.randint(0, 30, len(r)).astype(float)
+        used_r, used_c, ref = set(), set(), set()
+        for i in np.lexsort((c, r, d)):
+            if r[i] not in used_r and c[i] not in used_c:
+                used_r.add(r[i]); used_c.add(c[i]); ref.add((r[i], c[i]))
+        rows, cols = fp._greedy_match(r, c, d)
+        assert set(zip(rows, cols)) == ref
+
+
+LOCATE = {'omega': fp.locate_omega_pairs,
+          'eta': fp.locate_eta_pairs,
+          'horizontal': fp.locate_eta_pairs}
+
+
+@pytest.mark.parametrize('pair_type', sorted(LOCATE))
+def test_locate_pairs(sim, folder, pair_type):
+    # relocated (sx, sy) must match the forward-model grain positions
+    cf = sim.copy()
+    ds = make_dataset(folder)
+    ds.y0 = 0.0
+    fpi = _indexer(cf, ds)
+    _quiet(fpi.match_friedel_pairs, pair_type=pair_type, doplot=False)
+    i1, i2 = fp.get_pairs(cf, pair_type)
+    sx, sy = LOCATE[pair_type](cf, (i1, i2), ds=ds, y0=0.0)
+    assert len(i1) > 0
+    # single pairs are noisy (pixel noise, dty steps): check the per-grain
+    # median, which a sign or frame error moves by twice the grain position
+    for g in np.unique(cf.grain[i1]):
+        m = cf.grain[i1] == g
+        dx = np.median(sx[i1][m] - cf.sx_true[i1][m])
+        dy = np.median(sy[i1][m] - cf.sy_true[i1][m])
+        print(pair_type, 'grain', g, 'median offset', dx, dy)
+        assert abs(dx) < YSTEP and abs(dy) < YSTEP

@@ -31,7 +31,6 @@ from contextlib import contextmanager
 from tqdm import tqdm
 
 import scipy.spatial
-from scipy.sparse import csr_matrix
 
 from ImageD11 import columnfile, transform
 
@@ -128,10 +127,18 @@ class PeakSubsets:
                 setattr(self, attr, None)
 
     def _get_y0(self, y0):
+        """
+        y0 priority: argument, then ds.y0 (e.g. fitted with fit_y0.ipynb),
+        then the middle of the dty range. Sets ds.y0 in memory only: the
+        dataset file on disk is not changed.
+        """
+        if y0 is None:
+            y0 = getattr(self.dataset, 'y0', None)
         if y0 is None:
             y0 = 0.5 * (self.dataset.ymax + self.dataset.ymin)
+            logger.warning('no y0 given or found in dataset: using the middle '
+                           'of the dty range, y0 = %s', y0)
         self.dataset.y0 = y0
-        self.dataset.save()
         self.dataset.correct_bins_for_half_scan(self.dataset.y0)
                 
     # --- Internal methods ---
@@ -142,7 +149,7 @@ class PeakSubsets:
             scan hi :  dty = y0 + dy
             scan lo :  dty = y0 - dy
 
-        Sets ds.scans_subsets: list of Pair namedtuples ('Pair', ['yi_hi', 'yi_lo', 'dty_hi', 'dty_lo'])
+        Sets self.scans_subsets: list of Pair namedtuples ('Pair', ['yi_hi', 'yi_lo', 'dty_hi', 'dty_lo'])
         where yi_* are indices into ds.ybincens.
         """
         if self.is_half_acquisition:
@@ -175,7 +182,7 @@ class PeakSubsets:
             frame A :  dty = y0 + dy ,  omega = w
             frame B :  dty = y0 - dy ,  omega = (w + 180) mod 360
 
-        Sets ds.frames_subsets: list of Pair namedtuples
+        Sets self.frames_subsets: list of Pair namedtuples
         ('Pair', ['yi_A','yi_B','omi_A','omi_B', 'dty_A','dty_B','omega_A','omega_B'])
         with indices yi*, omi* into ds.ybincens and ds.obincens
         """
@@ -247,7 +254,7 @@ class PeakSubsets:
             bin lo :  eta_lo
             bin hi :  eta_lo + 180
 
-        Sets ds.eta_bins_subsets: list of Pair namedtuples ('Pair', ['ei_hi', 'ei_lo', 'eta_hi', 'eta_lo'])
+        Sets self.eta_bins_subsets: list of Pair namedtuples ('Pair', ['ei_hi', 'ei_lo', 'eta_hi', 'eta_lo'])
         where ei_* are indices into self.ebincens.
         """
         self._get_eta_bins(n_bins)
@@ -692,42 +699,75 @@ class FriedelPairIndexer:
     ----------
     cf          : ImageD11 columnfile 
     ds          : ImageD11.sinograms.dataset object
-    tol_gv      : float -- g-vector tolerance
-    tol_eta     : float -- eta angle tolerance (degrees)
+    tol_gv      : ignored, kept for backward compatibility (see tol_ang_g, tol_dg_rel)
+    tol_eta     : float -- eta angle tolerance (degrees). Also sets the margin
+                  around eta = 0 / 180 deg where the sign of eta is not trusted.
     tol_logI    : float -- log10(intensity) tolerance (np.inf to ignore)
-    weights     : dict | None -- User-defined weights for scaling search-space dimensions (Optional)
-    n_steps     : int -- number of distance increments in iterative KDTree search
+    weights     : ignored, kept for backward compatibility. The search space
+                  is scaled by the tolerances (see _search_space).
+    n_steps     : ignored, kept for backward compatibility (one-pass search,
+                  see match_pairs)
+    tol_omega   : float -- deviation from the expected omega of the mate
+                  (degrees, see _pair_angle_distance). np.inf to ignore.
+    k_neighbours: int -- max number of candidates per peak (see match_pairs)
+    intensity_tie_window : None | float -- use intensity to choose between
+                  candidates that are about equally close: the candidates
+                  within this distance of a peak's closest candidate are
+                  ranked by intensity ratio |ln(I1/I2)|. The distance is in
+                  search-space units (see _search_space): 1 = one tolerance,
+                  e.g. 0.2 = 20 % of the tolerances.
+                  None (default): distance only. See match_pairs.
+    tol_ang_g   : float -- angle between g1 and the expected mate direction (degrees)
+    tol_dg_rel  : float -- relative difference of g-vector norms, |ln|g1| - ln|g2||.
+                  For an omega pair from a source at distance dx from the rotation
+                  axis, along the beam, the parallax gives
+                  d|g|/|g| ~ 2 (dx/L) cos^2(theta) cos(2theta) ~ 2 dx/L
+                  (L: sample-detector distance). tol_dg_rel ~ 2 dx_max / L thus
+                  accepts sources up to dx_max anywhere in the sample, at any 2theta.
     PeakSubsets : PeakSubsets object | None -- paired subsets for friedel pair search by chunks
     """
 
     def __init__(self, cf, ds,
-                 tol_gv=0.02, tol_eta=0.5, tol_logI=np.inf,
-                 weights=None, n_steps=5):
+                 tol_gv=None, tol_eta=0.5, tol_logI=np.inf,
+                 weights=None, n_steps=None, tol_ang_g=1.0, tol_dg_rel=0.01,
+                 tol_omega=np.inf, k_neighbours=8, intensity_tie_window=None):
 
         self.cf      = cf
         self.ds      = ds
-        self.tol_gv  = tol_gv
         self.tol_eta = tol_eta
         self.tol_logI = tol_logI
-        self.weights  = weights
-        self.n_steps  = n_steps
+        self.tol_ang_g = tol_ang_g
+        self.tol_dg_rel = tol_dg_rel
+        self.tol_omega = tol_omega
+        self.k_neighbours = k_neighbours
+        self.intensity_tie_window = intensity_tie_window
         self.PeakSubsets = None   # filled by set_peak_subsets()
         self.outputs     = []     # filled by run_pairing() / match_*_pairs()
         self.logger = logging.getLogger(__name__ + '.FriedelPairIndexer')
         self.logger.setLevel(logging.INFO)
+        if weights is not None or tol_gv is not None:
+            self.logger.warning('tol_gv and weights are ignored: use tol_ang_g, '
+                                'tol_dg_rel and tol_eta')
+        if n_steps is not None:
+            self.logger.warning('n_steps is ignored: the KD-tree search is '
+                                'done in one pass (see k_neighbours)')
 
     def __repr__(self):
         return (
             'FriedelPairIndexer('
             'cf: {cf_rows} peaks, '
-            'tol_gv={tol_gv}, tol_eta={tol_eta}, tol_logI={tol_logI}, '
-            'n_steps={n_steps}, '
+            'tol_ang_g={tol_ang_g}, tol_dg_rel={tol_dg_rel}, '
+            'tol_eta={tol_eta}, tol_omega={tol_omega}, tol_logI={tol_logI}, '
+            'k_neighbours={k}, intensity_tie_window={tie}, '
             'outputs={n_out} chunk(s))'.format(
                 cf_rows=self.cf.nrows if self.cf is not None else None,
-                tol_gv=self.tol_gv,
+                tol_ang_g=self.tol_ang_g,
+                tol_dg_rel=self.tol_dg_rel,
                 tol_eta=self.tol_eta,
+                tol_omega=self.tol_omega,
                 tol_logI=self.tol_logI,
-                n_steps=self.n_steps,
+                k=self.k_neighbours,
+                tie=self.intensity_tie_window,
                 n_out=len(self.outputs)))
 
     def set_peak_subsets(self, n_eta_bins=360, y0=None):
@@ -756,29 +796,31 @@ class FriedelPairIndexer:
     # ------------------------------------------------------------------
     def match_friedel_pairs(self, pair_type = 'omega',
                             drop_unpaired=False,
-                            filter_mode = 'relaxed',
+                            filter_mode = None,
                             doplot=True,
-                            timeout = 120):
+                            timeout = 120,
+                            n_threads = -1):
         """
         Find Friedel pairs using a KDTree approach. The columnfile is split
         into two symmetric parts, and the symmetric partner is flipped to match
-        with the reference subset. Two KDtrees are build with these subset and
-        an iterative nearerst-neighbor search is performed to find the pairs
-        within a certain distance defined by the tolerance thresholds. 
+        with the reference subset. A KD-tree search gives the candidates within
+        the tolerance thresholds, and pairs are matched one-to-one, shortest
+        distance first (see match_pairs).
 
         Works for omega-pairs, eta-pairs and horizontal pairs.
-        WARNING: do not use on large (>10M peaks) sanning-3DXRD peakfiles: very slow!
-                 Use the chunk approach instead (self.match_omega_pairs_by_chunks)
+        WARNING: do not use on large (>10M peaks) scanning-3DXRD peakfiles: very slow!
+                 Use the chunk approach instead (self.match_friedel_pairs_by_chunks)
         
         Parameters
         ----------
         pair_type     : str; 'omega', 'eta' or 'horizontal'
         drop_unpaired : bool; If True non-paired peaks are filtered out from self.cf 
-        timeout       : float; max execution time (s) before timeout for _run_pairing.
-        filter_mode   : str; 'strict' or 'relaxed'
-                        controls how threshold filtering is performed during the search
-                        strict is slower but allows higher completeness for pair matching
-                        see also: self.run_pairing
+        n_threads     : int; threads for the KD-tree queries (-1: all cores)
+        timeout       : None | float; time limit (s) for the search, see
+                        match_pairs (t_max). Default 120 s; None: no limit.
+        filter_mode   : ignored, kept for backward compatibility. Tolerances
+                        are always applied to the candidates before matching
+                        (see match_pairs).
         Returns
         -------
         adds new colum '<pair_type>_pair_id' to self.cf
@@ -803,37 +845,12 @@ class FriedelPairIndexer:
 
         self.cf.addcolumn(np.full(self.cf.nrows, -1, dtype=int), pair_type+'_pair_id')
         
-        # -- 2. Search-space calibration -----------------------------
-        self.logger.info('--- SEARCH SPACE CALIBRATION [pilot pairing] ---')
-
-        # initial dist_max from tol params
-        dist_max = _physical_to_normalised_cutoff(
-            self.tol_gv, self.tol_eta, self.tol_logI, self.weights)
-        
-        # optimal weights for rescaling
-        _, rescaling_wts = self.estimate_search_scales(
-            idx1, idx2, 0.2 * dist_max, pair_type=pair_type)
-        
-        _w = {'gx': 1., 'gy': 1., 'gz': 1., 'eta': 1., 'I': 1.}
-        if self.weights is not None:
-            _w.update(self.weights)
-            
-        weights_eff = {k: _w[k] * rescaling_wts[k] for k in _w}
-        # updated dist_max
-        dist_max = _physical_to_normalised_cutoff(
-                    self.tol_gv, self.tol_eta, self.tol_logI, weights_eff)
-
-        self.logger.info('  Effective weights  : %s',
-            {k: '{:.3f}'.format(v) for k, v in weights_eff.items()})
-        self.logger.info('  Rescaled dist_max : %.4f', dist_max)
-
-        # -- 3. pair matching ----------------------------------------
+        # -- 2. pair matching ----------------------------------------
         verbose = self.logger.getEffectiveLevel() < 30
         self.run_pairing(idx1, idx2,
-                         pair_type   = pair_type,
-                         filter_mode = filter_mode,
-                         weights     = weights_eff,
-                         t_max = timeout)
+                         pair_type = pair_type,
+                         t_max = timeout,
+                         n_threads = n_threads)
         
         self.merge_outputs(pair_type     = pair_type,
                            drop_broken   = True,
@@ -846,7 +863,7 @@ class FriedelPairIndexer:
 
     def match_friedel_pairs_by_chunks(self,
                                      chunk_type ='scans', 
-                                     filter_mode='relaxed',
+                                     filter_mode=None,
                                      n_eta_bins = 360,
                                      drop_unpaired = False,
                                      extended_bin_search=False,
@@ -860,8 +877,9 @@ class FriedelPairIndexer:
         independently within mirror subsets (mirror dty scans or omega-dty frames),
         then merged into the master columnfile.
         
-        Works only for scanning-3DXRD datasets with a dty column. Only search for
-        omega-pairs. eta-pair search not implemented yet. 
+        Works only for scanning-3DXRD datasets with a dty column. The pair type
+        follows from chunk_type: omega-pairs ('scans', 'frames'), eta-pairs
+        ('eta_bins') or horizontal pairs ('minus_eta_bins').
 
         Parameters
         ----------
@@ -875,8 +893,9 @@ class FriedelPairIndexer:
         reset_psub    : bool (default False). reset self.Peaksubset if True. 
         n_workers     : int number of parallel worker processes.
                         -1 = use all available cores
-        filter_mode   : str; 'strict' or 'relaxed' (default strict)
-                        see also : self.match_friedel_pairs, self.run_pairing
+        timeout       : None | float; time limit (s) per chunk, see
+                        match_pairs (t_max). Default 120 s; None: no limit.
+        filter_mode   : ignored, kept for backward compatibility.
                         
         Returns
         -------
@@ -893,47 +912,11 @@ class FriedelPairIndexer:
         self.reset_outputs(pair_type+'_pair_id')
 
         pairs_list, valid_pairs, LUT = self.initialize_peaksubsets(chunk_type, n_eta_bins, reset_psub)
-        Psub  = self.PeakSubsets
         n_valid = valid_pairs.sum()
 
-        dist_max = _physical_to_normalised_cutoff(
-            self.tol_gv, self.tol_eta, self.tol_logI, self.weights)
-        
         self.logger.info('  %d pairs of subsets, %d valid', len(pairs_list), n_valid)
 
-        # -- 2. Search-space calibration --------------------------------------
-        self.logger.info('--- SEARCH SPACE CALIBRATION [pilot pairing] ---')
-
-        # a frame pair can hold a single peak: calibrate frames on a pair of scans
-        pilot_chunk = 'scans' if chunk_type == 'frames' else chunk_type
-        pilot_valid = getattr(Psub, 'valid_' + pilot_chunk + '_subsets')
-
-        # pick a pair near the middle 
-        s0 = 0
-        while not pilot_valid[s0]:
-            s0 += 1
-        idx1_pilot, idx2_pilot = Psub.select_pair(s0, pilot_chunk, return_as='idx')
-
-        # find weight factors for optimal rescaling
-        try:
-            _, rescaling_wts = self.estimate_search_scales(
-                idx1_pilot, idx2_pilot, 0.5 * dist_max, pair_type=pair_type)
-        except RuntimeError:
-            rescaling_wts = {'gx': 1., 'gy': 1., 'gz': 1., 'eta': 1., 'I': 1.}
-            
-        # combine user weights with auto-rescaling
-        _w = {'gx': 1., 'gy': 1., 'gz': 1., 'eta': 1., 'I': 1.}
-        if self.weights is not None:
-            _w.update(self.weights)
-        weights_eff = {k: _w[k] * rescaling_wts[k] for k in _w}
-        dist_max    = _physical_to_normalised_cutoff(
-            self.tol_gv, self.tol_eta, self.tol_logI, weights_eff)
-
-        self.logger.info('  Effective weights : %s',
-            {k: '{:.3f}'.format(v) for k, v in weights_eff.items()})
-        self.logger.info('  Rescaled dist_max : %.4f', dist_max)
-
-        #- - 3. Friedel pair matching (parallelize across chunks) ----------------
+        #- - 2. Friedel pair matching (parallelize across chunks) ----------------
         self.logger.info('--- FRIEDEL PAIR MATCHING ---')
 
         # Resolve number of workers
@@ -972,12 +955,9 @@ class FriedelPairIndexer:
                 idx1, idx2 = self.PeakSubsets.select_pair(pid, chunk_type, return_as='idx')
 
             worker_args.append((
-                pid, idx1, idx2,
-                pair_type,
-                filter_mode,
-                weights_eff,
-                self.tol_gv, self.tol_eta, self.tol_logI,
-                self.n_steps, timeout, verbose,
+                pid, idx1, idx2, pair_type,
+                self._pairing_kwargs(n_threads=1, verbose=verbose,
+                                     t_max=timeout),
             ))
 
         self.logger.info('  %d chunks  |  %d worker(s)  |  %d cores available',
@@ -988,7 +968,7 @@ class FriedelPairIndexer:
         try:
             if n_workers == 1:
                 # serial path -- useful for debugging, avoids fork overhead
-                raw_results = [_worker_run_pairing(a) for a in tqdm(worker_args)]
+                raw_results = [_worker_match_pairs(a) for a in tqdm(worker_args)]
             else:
                 ctx  = mp.get_context('fork')
                 with ctx.Pool(processes=n_workers,
@@ -996,7 +976,7 @@ class FriedelPairIndexer:
                     raw_results = list(
                     tqdm(
                             pool.imap_unordered(
-                                _worker_run_pairing, worker_args),
+                                _worker_match_pairs, worker_args),
                             total=len(worker_args),
                         )
                     )
@@ -1035,8 +1015,8 @@ class FriedelPairIndexer:
         omega_pair 0:  peak p00  ,  peak p01
         omega_pair 1:  peak p10  ,  peak p11
 
-        Both match_omega_pairs() and match_eta_pairs() must have been called
-        first so that 'omega_pair_id' and 'eta_pair_id' columns exist in self.cf.
+        match_friedel_pairs(_by_chunks) must have been run first for both
+        omega and eta pairs so that 'omega_pair_id' and 'eta_pair_id' columns exist in self.cf.
 
         Writes a new column 'quadruplet_id' to self.cf:
             -1  : peak not part of any quadruplet
@@ -1248,97 +1228,31 @@ class FriedelPairIndexer:
 
 
         
-    def estimate_search_scales(self, idx1, idx2, dist_cutoff, pair_type='omega'):
-        """
-        Pilot pairing on a small subset to estimate typical pair distances
-        along each search-space dimension and derive normalised weights.
-
-        Parameters
-        ----------
-        idx1, idx2   : index arrays into self.cf (reference / partner subset)
-        dist_cutoff  : float -- initial normalised cutoff for the pilot KDTree
-        verbose      : bool
-
-        Returns
-        -------
-        scales       : (5,) array of median distances per dimension
-        weights_dict : dict of normalised weights keyed by dimension name
-        """
-        self.logger.debug('pilot search: searching pairs within %.4f'
-                  ' dist tolerance radius', dist_cutoff)
-        
-        cf = self.cf
-        s1, _ = _search_space(cf, idx1, weights=None)
-        s2, _ = _search_space(cf, idx2, weights=None, flip=pair_type)
-
-        # iterative KDTree search -- widen dist_cutoff in steps until enough pairs are found
-        n_total   = min(len(idx1), len(idx2))
-        min_pairs = int(0.5 * n_total) if n_total < 2000 else 1000
-        step_size = dist_cutoff / 10
-
-        dists = rows = cols = np.array([])
-        for i in range(1, 11):
-            cutoff_i = step_size * i
-            dij = _compute_dist_matrix(s1, s2, cutoff_i)
-            dists, rows, cols = _clean_dist_matrix(dij, verbose=False)
-            self.logger.info('  pilot search: cutoff=%.4f  pairs found: %d',
-                cutoff_i, len(rows))
-            if len(rows) >= min_pairs:
-                break
-
-        if len(rows) < min_pairs:
-            raise RuntimeError(
-                'Only {found} pilot pairs found after 10 iterations '
-                '(cutoff={cutoff:.4f}, threshold={thr}). '
-                'Check peak overlap between the two frames, or increase '
-                'dist_cutoff.'.format(
-                    found=len(rows), cutoff=dist_cutoff, thr=min_pairs))
-        
-        # per-dimension residuals
-        d_gv, d_eta, d_logI = _physical_pair_distance( cf, idx1[rows], idx2[cols], pair_type)
-
-        # scale factors: median absolute deviation -- robust to outliers
-        d_gv_med  = np.nanmedian(d_gv)
-        d_eta_med = np.nanmedian(d_eta)
-        d_logI_med = np.nanmedian(d_logI)
-
-        scales = np.array([d_gv_med, d_gv_med, d_gv_med, d_eta_med, d_logI_med])
-        scales = np.where(scales < 1e-3 * np.median(scales), np.inf, scales) # near zero -> inf 
-        d_eucl = np.linalg.norm(scales[np.isfinite(scales)])
-
-        weights     = 1.0 / scales
-        weights    /= weights.max()
-        keys        = 'gx,gy,gz,eta,I'.split(',')
-        weights_dict = {k: w for k, w in zip(keys, weights)}
-
-        self.logger.info('Typical (median) pair distances in non-weighted search space:')
-        self.logger.info('  gvecs: %.4f', d_gv_med)
-        self.logger.info('  eta:   %.4f deg', d_eta_med)
-        self.logger.info('  logI:  %.4f', d_logI_med)
-        self.logger.info('  Euclidean dist: %.4f', d_eucl)
-        return scales, weights_dict
-        
+    def _pairing_kwargs(self, n_threads=1, verbose=False, t_max=120):
+        """ keyword arguments of match_pairs from the indexer settings """
+        return dict(tol_eta      = self.tol_eta,
+                    tol_logI     = self.tol_logI,
+                    tol_ang_g    = self.tol_ang_g,
+                    tol_dg_rel   = self.tol_dg_rel,
+                    tol_omega    = self.tol_omega,
+                    k_neighbours = self.k_neighbours,
+                    intensity_tie_window  = self.intensity_tie_window,
+                    n_threads    = n_threads,
+                    t_max        = t_max,
+                    verbose      = verbose)
 
     def run_pairing(self, idx1, idx2,
                     pair_type='omega',
-                    filter_mode = 'strict',
-                    weights=None,
-                    t_max = 120):
-        """ class-level launcher for _run_pairing"""
+                    filter_mode = None,
+                    t_max = 120,
+                    n_threads = -1):
+        """ class-level launcher for match_pairs.
+        t_max: time limit (s), default 120; None: no limit (see match_pairs).
+        filter_mode: ignored, kept for backward compatibility """
 
         verbose = self.logger.getEffectiveLevel() < 30
-
-        results =  _run_pairing(self.cf, idx1, idx2,
-                                pair_type   = pair_type,
-                                filter_mode = filter_mode,
-                                weights     = weights,
-                                tol_gv      = self.tol_gv,
-                                tol_eta     = self.tol_eta,
-                                tol_logI    = self.tol_logI,
-                                n_steps     = self.n_steps,
-                                verbose     = verbose,
-                                t_max       = t_max)
-        
+        results = match_pairs(self.cf, idx1, idx2, pair_type=pair_type,
+                              **self._pairing_kwargs(n_threads, verbose, t_max))
         self.outputs.append(results)
 
         
@@ -1373,7 +1287,10 @@ class FriedelPairIndexer:
         if valid_outputs:
             # -- collect all candidates ----------------------------------------
             # idx_ref and idx_partner are the two interleaved entries per pair
-            cand_dist  = np.concatenate([o['d_gv'][0::2]    for o in valid_outputs])
+            # rank by distance in the search space (same metric as the
+            # matching); 'd_gv' for outputs that have no 'dist'
+            cand_dist  = np.concatenate([o.get('dist', o['d_gv'])[0::2]
+                                         for o in valid_outputs])
             cand_i1    = np.concatenate([o['idx'][0::2]     for o in valid_outputs])
             cand_i2    = np.concatenate([o['idx'][1::2]     for o in valid_outputs])
 
@@ -1478,114 +1395,57 @@ class FriedelPairIndexer:
 def _wrap_eta(eta):
     return (eta + 180.0) % 360.0 - 180.0    # maps to (-180, 180]
 
-def _search_space(cf, idx, weights=None, flip=None):
+def _search_space(cf, idx, tol_ang_g, tol_dg_rel, tol_eta, flip=None):
     """
-    Builds the 5D search space (gx, gy, gz, eta, logI) for friedel pairs.
-    User weights allow fine-tuning contributions per dimension. 
+    Builds the search space for friedel pairs: g-vector direction, g-vector
+    norm and sign of eta, each scaled by its tolerance.
+
+    Columns (N, 5):
+      0-2 : unit vector g/|g|, divided by the chord 2*sin(tol_ang_g/2).
+            The chord between unit vectors at angle a is 2*sin(a/2), so a
+            mate within tol_ang_g is within 1 on these three axes.
+      3   : ln|g| / tol_dg_rel (relative difference of norms)
+      4   : clip(sin(eta) / tol_eta[rad], -1, 1). Discriminates the sign of
+            eta: the omega-mate and the eta-mate of a peak have the same g and
+            differ only by this sign. A mate within tol_eta of the expected eta
+            is within 1 on this axis; a mate of the wrong sign is at 2, except
+            within tol_eta of eta = 0 / 180 deg where the sign is unstable.
+    A mate within all three tolerances is therefore within sqrt(3) of the
+    reference peak. Intensity is not used.
 
     Parameters
     ----------
-    idx     : index array into cf
-    weights : dict, optional keys 'gx','gy','gz','eta','I'  (default all 1.0)
-              user-defined scaling factors for search dimensions
-              > 1 increase importance, < 1 decrease it, ~0 mutes it
-
-    flip    : None | 'omega' | 'eta' | 'horizontal'.
-              Flip partner space for omega, eta or horizontal pairs search
+    idx       : index array into cf
+    tol_ang_g : float -- angle between g-vectors (degrees)
+    tol_dg_rel : float -- relative difference of g-vector norms
+    tol_eta   : float -- eta tolerance (degrees)
+    flip      : None | 'omega' | 'eta' | 'horizontal'.
+                Flip partner space for omega, eta or horizontal pairs search
     Returns
     -------
-    space   : (N, 5) search space rescaled according to input weights
-    weights : rescaling weights dict
+    space   : (N, 5) array
     """
-    _w = {'gx': 1., 'gy': 1., 'gz': 1., 'eta': 1., 'I': 1.}
-    if weights is not None:
-        _w.update(weights)
-
-    gx  = cf.gx[idx]
-    gy  = cf.gy[idx]
-    gz  = cf.gz[idx]
+    g   = np.column_stack([cf.gx[idx], cf.gy[idx], cf.gz[idx]])
     eta = cf.eta[idx]
-    logI = np.log10(np.maximum(cf.sum_intensity[idx], 1e-10))
 
     if flip == 'omega':
-        gx, gy, gz = -gx, -gy, -gz
+        g   = -g
         eta = _wrap_eta(180.0 - eta)
     elif flip == 'eta':
-        gx, gy, gz = -gx, -gy, -gz
+        g   = -g
         eta = _wrap_eta(180.0 + eta)
     elif flip == 'horizontal':
         eta = _wrap_eta(-eta)
 
+    gnorm = np.sqrt((g * g).sum(axis=1))
+    chord = 2. * np.sin(np.radians(tol_ang_g) / 2.)
+    sign_eta = np.clip(np.sin(np.radians(eta)) / np.radians(tol_eta), -1., 1.)
+
     space = np.column_stack([
-        gx   * _w['gx'],
-        gy   * _w['gy'],
-        gz   * _w['gz'],
-        eta  * _w['eta'],
-        logI * _w['I']])
-
-    return space, _w
-
-# slow whith large dist_cutoff
-#def _compute_dist_matrix__(space_ref, space_partner, dist_cutoff):
-#    """
-#    Build sparse distance matrix between reference and partner search spaces.
-#    """
-#    tree_ref     = scipy.spatial.cKDTree(space_ref)
-#    tree_partner = scipy.spatial.cKDTree(space_partner)
-#    dij = csr_matrix(tree_ref.sparse_distance_matrix(tree_partner, dist_cutoff))
-#    return dij
-
-def _compute_dist_matrix(space_ref, space_partner, dist_cutoff):
-    """
-    Find nearest neighbour in space_partner for each point in space_ref,
-    within dist_cutoff. Returns as a sparse matrix. 
-    """
-    tree_partner = scipy.spatial.cKDTree(space_partner)
-    # k=1: only the single nearest neighbour
-    dists, col_ind = tree_partner.query(
-        space_ref,
-        k=1,
-        distance_upper_bound=dist_cutoff)
-
-    # filter out points with no neighbour within cutoff
-    valid    = np.isfinite(dists)
-    row_ind  = np.where(valid)[0]
-    col_ind  = col_ind[valid]
-    dists    = dists[valid]
-
-    dij = csr_matrix(
-        (dists, (row_ind, col_ind)),
-        shape=(len(space_ref), len(space_partner)))
-    return dij
-
-def _clean_dist_matrix(dij, verbose=True):
-    """
-    Clean sparse distance matrix to ensure 1-to-1 peak matching.
-    Returns row,col indices in dij and corresponding pair distances (dist)
-    """
-    if dij.nnz == 0:
-        return np.array([]), np.array([], dtype=int), np.array([], dtype=int)
-
-    nnz_col = np.count_nonzero(dij.getnnz(axis=0))
-    nnz_row = np.count_nonzero(dij.getnnz(axis=1))
-    N_candidates = min(nnz_col, nnz_row)
-
-    coo   = dij.tocoo()
-    rows, cols, dists = coo.row, coo.col, coo.data
-
-    # pass 1: for each column keep only the closest row (lowest row on ties)
-    order = np.lexsort((rows, dists, cols))
-    keep  = order[np.r_[True, cols[order][1:] != cols[order][:-1]]]
-    rows, cols, dists = rows[keep], cols[keep], dists[keep]
-
-    # pass 2: for each row keep only the closest column (lowest column on ties)
-    order = np.lexsort((cols, dists, rows))
-    keep  = order[np.r_[True, rows[order][1:] != rows[order][:-1]]]
-    rows, cols, dists = rows[keep], cols[keep], dists[keep]
-
-    if verbose:
-        print('{} pairs kept out of {} possible matches'.format(len(rows), N_candidates))
-    return dists, rows, cols
+        g / np.maximum(gnorm, 1e-12)[:, None] / chord,
+        np.log(np.maximum(gnorm, 1e-12)) / tol_dg_rel,
+        sign_eta])
+    return space
 
 def _physical_pair_distance(cf, idx1, idx2, pair_type='omega'):
     """
@@ -1623,14 +1483,46 @@ def _physical_pair_distance(cf, idx1, idx2, pair_type='omega'):
     
     return d_gvec, d_eta, d_logI
 
-def _filter_pairs_physical(cf, idx1, idx2, pair_type, tol_gvec=0.05, tol_eta=1.0, tol_logI=1.0):
+def _gvec_angle_and_dnorm(cf, idx1, idx2, pair_type='omega'):
     """
-    Filter matched pairs using physical tolerances.
-    Return bool mask on idx1,idx2 for pairs that pass all tolerances
+    Angle (degrees) between g1 and the expected mate direction (-g2, or g2 for
+    horizontal pairs), and relative difference of g-vector norms |ln|g1| - ln|g2||.
     """
-    d_gvec, d_eta, d_logI = _physical_pair_distance(cf, idx1, idx2, pair_type)
-    mask = (d_gvec < tol_gvec) & (d_eta < tol_eta) & (d_logI < tol_logI)
+    s = 1 if pair_type == 'horizontal' else -1
+    g1 = np.column_stack([cf.gx[idx1], cf.gy[idx1], cf.gz[idx1]])
+    g2 = s * np.column_stack([cf.gx[idx2], cf.gy[idx2], cf.gz[idx2]])
+    n1 = np.sqrt((g1 * g1).sum(axis=1))
+    n2 = np.sqrt((g2 * g2).sum(axis=1))
+    cosa = (g1 * g2).sum(axis=1) / np.maximum(n1 * n2, 1e-24)
+    angle = np.degrees(np.arccos(np.clip(cosa, -1., 1.)))
+    d_rel = np.abs(np.log(np.maximum(n1, 1e-12) / np.maximum(n2, 1e-12)))
+    return angle, d_rel
+
+def _filter_pairs_physical(cf, idx1, idx2, pair_type, tol_eta=1.0,
+                           tol_logI=np.inf, tol_omega=np.inf):
+    """
+    Filter candidate pairs using the tolerances that the search space does
+    not test exactly: eta (the search space only keeps the sign of eta),
+    omega (deviation from the expected omega of the mate, see
+    _pair_angle_distance) and log10(intensity). The g-vector angle and norm
+    tolerances are tested exactly in the search space (see _space_box_mask).
+    Return bool mask on idx1, idx2 for pairs that pass all tolerances.
+    """
+    _, d_eta, d_logI = _physical_pair_distance(cf, idx1, idx2, pair_type)
+    mask = (d_eta < tol_eta) & (d_logI < tol_logI)
+    if np.isfinite(tol_omega):
+        _, d_omega = _pair_angle_distance(cf, idx1, idx2, pair_type)
+        mask &= d_omega < tol_omega
     return mask
+
+def _space_box_mask(space1, space2):
+    """
+    Exact g-vector tolerances, from the search space (see _search_space):
+    |u1 - u2| <= 1 on the unit-vector axes  <=>  angle <= tol_ang_g
+    |ln|g1| - ln|g2|| <= 1 on axis 3         <=>  norm mismatch <= tol_dg_rel
+    """
+    dv = space1 - space2
+    return ((dv[:, :3]**2).sum(axis=1) <= 1.) & (np.abs(dv[:, 3]) <= 1.)
 
 def _wrong_omegas(cf, idx1, idx2, tol=1e-4):
     """ remove dubious pairs for eta pairing"""
@@ -1638,252 +1530,279 @@ def _wrong_omegas(cf, idx1, idx2, tol=1e-4):
     wrong =  np.abs(_wrap_eta(diff)) < tol
     return wrong
 
-def _physical_to_normalised_cutoff(tol_gvec, tol_eta, tol_logI, weights=None):
+def _kdtree_query(tree, x, k, dist_max, n_threads=1):
+    """cKDTree.query with threads when scipy supports it (workers: scipy >= 1.6,
+    n_jobs: scipy < 1.6). Always returns 2D arrays (len(x), k)."""
+    try:
+        d, j = tree.query(x, k=k, distance_upper_bound=dist_max,
+                          workers=n_threads)
+    except TypeError:
+        try:
+            d, j = tree.query(x, k=k, distance_upper_bound=dist_max,
+                              n_jobs=n_threads)
+        except TypeError:
+            d, j = tree.query(x, k=k, distance_upper_bound=dist_max)
+    return d.reshape(len(x), -1), j.reshape(len(x), -1)
+
+def _greedy_match(rows, cols, cost):
     """
-    Convert physical tolerances to a normalised dist_cutoff for KDTree
-    search in the rescaled search space.
+    Greedy 1-to-1 matching on candidate edges (rows[i], cols[i], cost[i]):
+    edges are taken by increasing cost (ties: lowest row, then lowest col)
+    and accepted when both peaks are still free.
 
-    Returns
-    -------
-    dist_max : float -- normalised cutoff for KDTree
+    Vectorised: edges are sorted once; then each round accepts every edge
+    that is the first (best) edge of its row AND of its column, and removes
+    the edges touching a peak matched in this round. Such an edge is
+    accepted by the sequential loop too, so the result is the same.
+
+    Returns rows, cols of the accepted edges.
     """
-    _w = {'gx': 1., 'gy': 1., 'gz': 1., 'eta': 1., 'I': 1.}
-    if weights is not None:
-        _w.update(weights)
-    # normalised tolerance per dimension
-    tol_gvec_n = tol_gvec * _w['gx']
-    tol_eta_n  = tol_eta  * _w['eta']
-    tol_logI_n = tol_logI * _w['I']
+    if len(rows) == 0:
+        return np.zeros(0, dtype=int), np.zeros(0, dtype=int)
+    order = np.lexsort((cols, rows, cost))
+    rows, cols = rows[order], cols[order]
+    nr, nc = rows.max() + 1, cols.max() + 1
+    out_r, out_c = [], []
+    while len(rows):
+        pos = np.arange(len(rows))
+        # first edge of each row / column: write in reverse order, last write wins
+        first_r = np.full(nr, -1, dtype=int)
+        first_r[rows[::-1]] = pos[::-1]
+        first_c = np.full(nc, -1, dtype=int)
+        first_c[cols[::-1]] = pos[::-1]
+        acc = (first_r[rows] == pos) & (first_c[cols] == pos)
+        out_r.append(rows[acc])
+        out_c.append(cols[acc])
+        used_r = np.zeros(nr, dtype=bool)
+        used_r[rows[acc]] = True
+        used_c = np.zeros(nc, dtype=bool)
+        used_c[cols[acc]] = True
+        keep = ~used_r[rows] & ~used_c[cols]
+        rows, cols = rows[keep], cols[keep]
+    return np.concatenate(out_r), np.concatenate(out_c)
 
-    # L2 norm of per-dimension tolerances, ignoring inf (muted dimensions)
-    components = np.array([tol_gvec_n, tol_gvec_n, tol_gvec_n, tol_eta_n, tol_logI_n])
-    components = components[np.isfinite(components)]
-    dist_max   = np.sqrt(np.sum(components**2))
-    return dist_max
-
-def _run_pairing(cf, idx1, idx2,
-                 pair_type='omega',
-                 filter_mode='relaxed',
-                 weights=None,
-                 tol_gv=0.05,
-                 tol_eta=0.5,
-                 tol_logI=np.inf,
-                 n_steps=5,
-                 t_max = 120,
-                 verbose=True):
+def match_pairs(cf, idx1, idx2,
+                pair_type='omega',
+                tol_eta=0.5,
+                tol_logI=np.inf,
+                tol_ang_g=1.0,
+                tol_dg_rel=0.01,
+                tol_omega=np.inf,
+                k_neighbours=8,
+                intensity_tie_window=None,
+                n_threads=1,
+                block_size=500000,
+                t_max=120,
+                verbose=True):
     """
     Find Friedel pairs between two subsets of cf defined by idx1, idx2.
     Does NOT write to cf: returns a result dict
+
+    Method (one KD-tree pass, greedy matching by distance):
+      0. mutual nearest neighbours (k=1 query in both directions) that pass
+         the tolerances are accepted at once: such an edge is the shortest
+         of its row and of its column, so step 2 would accept it anyway.
+      1. for the remaining peaks, query the k_neighbours nearest candidates
+         within dist_max = sqrt(3) (the ball that contains the tolerance box,
+         see _search_space), by blocks of rows; keep only the candidates that
+         pass all tolerances (exact g angle / norm in the search space, then
+         eta, omega, intensity).
+      2. greedy 1-to-1 matching of the candidates, shortest distance first
+         (_greedy_match). A candidate that fails a tolerance never blocks a
+         peak, and every peak can still be paired with its next candidate.
 
     Parameters
     ----------
     cf          : ImageD11 columnfile (read-only)
     idx1, idx2  : int arrays -- indices into cf defining the two subsets
     pair_type   : 'omega', 'eta' or 'horizontal'
-    weights     : dict | None -- search-space dimension weights,
-                  keys: 'gx', 'gy', 'gz', 'eta', 'I'
-    tol_gv      : float -- g-vector tolerance (Angstrom^-1)
     tol_eta     : float -- eta angle tolerance (degrees)
     tol_logI    : float -- log10(intensity) tolerance (np.inf to ignore)
-    n_steps     : int   -- number of distance increments in iterative search
-    t_max       : max execution time (seconds) -- stop early if exceeded
+    tol_ang_g   : float -- angle between g1 and the expected mate direction (degrees)
+    tol_dg_rel  : float -- relative difference of g-vector norms (see FriedelPairIndexer)
+    tol_omega   : float -- deviation from the expected omega of the mate
+                  (degrees, see _pair_angle_distance). np.inf to ignore.
+    k_neighbours: int -- max number of candidates per peak. It only caps
+                  memory (N * k candidates); it must exceed the number of
+                  candidates within the tolerances (clusters of near-identical
+                  peaks in 2D scanning data). A warning is logged when the
+                  k-th candidate of a peak still passes the tolerances.
+    intensity_tie_window : None | float -- use intensity to choose between
+                  candidates that are about equally close.
+                  None (default): candidates are ranked by their distance in
+                  the search space only.
+                  float w: for each reference peak, the candidates within w
+                  of its closest candidate (d <= d_min + w) count as equally
+                  close and are ranked by intensity: the one whose intensity
+                  is closest to the reference peak (smallest |ln(I1/I2)|)
+                  comes first. Candidates farther than d_min + w come after,
+                  ranked by distance. Distances are in search-space units,
+                  where 1 is one tolerance (see _search_space): w = 0.2 means
+                  "equally close within 20 % of the tolerance".
+                  Useful for clusters of near-identical candidates (2D peaks
+                  of the same reflection over neighbouring dty). The intensity
+                  ratio of the two peaks of a pair also changes with absorption
+                  and beam profile: use with care.
+    n_threads   : int -- threads for the KD-tree queries (-1: all; needs
+                  scipy >= 1.6, otherwise one thread)
+    block_size  : int -- rows per KD-tree query block (memory)
+    t_max       : None | float -- time limit (seconds). Checked after step 0
+                  and after each block of step 1: when exceeded, the search
+                  stops and the candidates found so far are matched (peaks of
+                  the blocks not searched stay unpaired). The step in progress
+                  is not interrupted, so a block (about 2-5 s per million
+                  peaks) can run past the limit. Default 120 s; None: no limit.
     verbose     : bool
-    filter_mode: 'strict' or 'relaxed' (default: strict) 
-            "strict"  -> tolerance filter applied at each KDtree search iteration.
-                         slower but less likely to miss pairs 
-            "relaxed" -> pairs are accumulated without filtering at each KDTree
-                        search iterations. tolerance filter is applied once after
-                        search loop is completed.
-                        Faster but may miss some pairs. 
-   
-    result dict: keys 'idx', 'pair_id'
+
+    result dict: keys 'idx', 'pair_id', 'd_gv', 'dist'
                  idx     : (2*N,), interleaved pairs indices [r0,p0,r1,p1,...]
                  pair_id : (2*N,), unique pair identifier
+                 d_gv    : (2*N,), |g1 +/- g2| (Angstrom^-1)
+                 dist    : (2*N,), distance in the search space
     """
-    _w     = weights if weights is not None else weights
-
     def _print(msg):
         if verbose:
             print(msg)
 
-    def _section(title):
-        if verbose:
-            print('\n{}'.format('-' * 50))
-            print('  {}'.format(title))
-            print('{}'.format('-' * 50))
-
-    def _progress_bar(n_paired, n_total, width=30):
-        frac   = n_paired / n_total if n_total > 0 else 0
-        filled = int(width * frac)
-        bar    = '#' * filled + '.' * (width - filled)
-        return '  [{bar}] {pct:.1f}%  ({n}/{tot})'.format(
-            bar=bar, pct=100 * frac, n=n_paired, tot=n_total)
-
-    # -- 1. Initialisation ---------------------------------------------
-    _section('FRIEDEL PAIR SEARCH  [{}]'.format(pair_type))
-
-    free1    = np.ones(len(idx1), dtype=bool)
-    free2    = np.ones(len(idx2), dtype=bool)
-    partner1 = np.full(len(idx1), -1, dtype=int)
-    dist_max = _physical_to_normalised_cutoff(tol_gv, tol_eta, tol_logI, _w)
-    dist_steps = np.linspace(dist_max / n_steps, dist_max, n_steps)
-    n_total    = min(len(idx1), len(idx2))
-        
+    idx1 = np.asarray(idx1, dtype=int)
+    idx2 = np.asarray(idx2, dtype=int)
+    dist_max = np.sqrt(3.)   # corner of the unit tolerance box, see _search_space
+    n_total  = min(len(idx1), len(idx2))
+    _print('\n{}\n  FRIEDEL PAIR SEARCH  [{}]\n{}'.format('-' * 50, pair_type, '-' * 50))
     _print('  Subsets    : {} + {} peaks'.format(len(idx1), len(idx2)))
-    _print('  Tolerances : gv={}  eta={} deg  logI={}'.format(
-            tol_gv, tol_eta, tol_logI))
-    _print('  dist_max   : {:.4f}  ({} steps)'.format(dist_max, n_steps))
+    _print('  Tolerances : angle={} deg  dg_rel={}  eta={} deg  omega={} deg  logI={}'.format(
+            tol_ang_g, tol_dg_rel, tol_eta, tol_omega, tol_logI))
 
-    # -- 2. Iterative matching -----------------------------------------
-    _section('ITERATIVE PAIR MATCHING [{} steps]'.format(len(dist_steps)) )
+    empty = {'idx'    : np.array([], dtype=int),
+             'pair_id': np.array([], dtype=int),
+             'd_gv'   : np.array([], dtype=float),
+             'dist'   : np.array([], dtype=float)}
+    if n_total == 0:
+        _print('  WARNING: empty subset -- returning empty output.')
+        return empty
 
-    t_start  = _perf_counter()
-    timed_out = False
+    t_start = _perf_counter()
+    space1 = _search_space(cf, idx1, tol_ang_g, tol_dg_rel, tol_eta)
+    space2 = _search_space(cf, idx2, tol_ang_g, tol_dg_rel, tol_eta, flip=pair_type)
 
-    for i, dist_cutoff in enumerate(dist_steps):
+    def _passes(r, c):
+        ok = _space_box_mask(space1[r], space2[c])
+        ok[ok] = _filter_pairs_physical(cf, idx1[r[ok]], idx2[c[ok]], pair_type,
+                                        tol_eta, tol_logI, tol_omega)
+        ok[ok] = ~_wrong_omegas(cf, idx1[r[ok]], idx2[c[ok]])
+        return ok
 
-         # -- timeout check ---------------
-        elapsed = _perf_counter() - t_start
-        if elapsed > t_max:
-            timed_out = True
-            logger.warning(
-                '_run_pairing timed out after %.1f s at step %d/%d '
-                '(cutoff=%.4f). Returning %d pairs matched so far. '
-                'Consider tightening tolerances or adjusting weights.',
-                elapsed, i + 1, n_steps, dist_cutoff, (~free1).sum())
-            break
-        
-        if free1.sum() < 1 or free2.sum() < 1:
-            _print('  No free peaks remaining -- stopping early.')
-            break
-            
-        # -- indices into global cf ---------
-        cur_idx1 = idx1[free1]
-        cur_idx2 = idx2[free2]
+    # -- 0. mutual nearest neighbours ----------------------------------
+    # skipped with intensity_tie_window: the matching cost is then not the distance
+    r0 = c0 = np.zeros(0, dtype=int)
+    if intensity_tie_window is None:
+        d12, j12 = _kdtree_query(scipy.spatial.cKDTree(space2), space1, 1, dist_max, n_threads)
+        d21, j21 = _kdtree_query(scipy.spatial.cKDTree(space1), space2, 1,
+                                 dist_max, n_threads)
+        r0 = np.nonzero(np.isfinite(d12[:, 0]))[0]
+        c0 = j12[r0, 0]
+        mutual = np.isfinite(d21[c0, 0]) & (j21[c0, 0] == r0)
+        r0, c0 = r0[mutual], c0[mutual]
+        ok = _passes(r0, c0)
+        r0, c0 = r0[ok], c0[ok]
+        _print('  step 0 : {} mutual nearest neighbours accepted'.format(len(r0)))
 
-         # -- search space construction -----
-        space_1, _ = _search_space(cf, cur_idx1, _w)
-        space_2, _ = _search_space(cf, cur_idx2, _w, flip=pair_type)
+    # -- 1. candidates for the remaining peaks -------------------------
+    free1 = np.ones(len(idx1), dtype=bool)
+    free1[r0] = False
+    free2 = np.ones(len(idx2), dtype=bool)
+    free2[c0] = False
+    rows_left = np.nonzero(free1)[0]
+    R, C, D = [], [], []
+    n_saturated = 0
+    if free2.any() and len(rows_left):
+        cols_left = np.nonzero(free2)[0]
+        tree2_left = scipy.spatial.cKDTree(space2[cols_left])
+        for b in range(0, len(rows_left), block_size):
+            elapsed = _perf_counter() - t_start
+            if t_max is not None and elapsed > t_max:
+                logger.warning(
+                    'match_pairs timed out after %.1f s: %d of %d peaks not '
+                    'searched stay unpaired. Increase t_max, tighten the '
+                    'tolerances or use chunks.', elapsed,
+                    len(rows_left) - b, len(idx1))
+                break
+            rb = rows_left[b:b + block_size]
+            d, j = _kdtree_query(tree2_left, space1[rb], k_neighbours,
+                                 dist_max, n_threads)
+            found = np.isfinite(d)
+            # saturated: the k-th (farthest) candidate still passes the
+            # tolerances, so a farther one might too
+            last = np.nonzero(found[:, -1])[0]
+            if len(last):
+                n_saturated += int(_passes(rb[last], cols_left[j[last, -1]]).sum())
+            r = rb[np.nonzero(found)[0]]
+            c = cols_left[j[found]]
+            d = d[found]
+            ok = _passes(r, c)
+            R.append(r[ok]); C.append(c[ok]); D.append(d[ok])
+    if n_saturated > 0:
+        logger.warning('%d peaks have %d or more candidates within the '
+                       'tolerances: some pairs may be missed. Increase '
+                       'k_neighbours or tighten the tolerances.',
+                       n_saturated, k_neighbours)
 
-        # -- KDTree distance matrix
-        dij = _compute_dist_matrix(space_1, space_2, dist_cutoff)
-        if dij.nnz == 0:
-            _print('  step {i}/{n}  cutoff={c:.4f}  -> no candidates'.format(
-                i=i+1, n=n_steps, c=dist_cutoff))
-            continue
+    # -- 2. greedy matching --------------------------------------------
+    if R:
+        r, c, d = np.concatenate(R), np.concatenate(C), np.concatenate(D)
+    else:
+        r, c, d = (np.zeros(0, dtype=int), np.zeros(0, dtype=int),
+                   np.zeros(0, dtype=float))
+    cost = d
+    if intensity_tie_window is not None and len(r):
+        dlnI = np.abs(np.log(np.maximum(cf.sum_intensity[idx1[r]], 1e-10)) -
+                      np.log(np.maximum(cf.sum_intensity[idx2[c]], 1e-10)))
+        # per reference peak: candidates within w of its closest candidate
+        # are tied; their cost is moved into [dmin, dmin + w) and ordered by
+        # intensity mismatch. Other candidates keep cost = distance (> dmin + w).
+        w = float(intensity_tie_window)
+        dmin = np.full(len(idx1), np.inf)
+        np.minimum.at(dmin, r, d)
+        tied = d <= dmin[r] + w
+        cost = np.where(tied, dmin[r] + w * dlnI / (1. + dlnI), d)
+    r1, c1 = _greedy_match(r, c, cost)
+    _print('  step 1-2 : {} pairs from {} candidates'.format(len(r1), len(r)))
 
-        _, local_rows, local_cols = _clean_dist_matrix(dij, verbose=False)
-        if len(local_rows) == 0:
-            _print('  step {i}/{n}  cutoff={c:.4f}  -> no unique matches'.format(
-                i=i+1, n=n_steps, c=dist_cutoff))
-            continue
-                
-        # -- tolerance filtering (strict filter_mode)
-        if filter_mode == 'strict':
-            tol_mask = _filter_pairs_physical(
-                            cf, cur_idx1[local_rows], cur_idx2[local_cols],
-                            pair_type, tol_gv, tol_eta, tol_logI)
-            
-            wrong_om = _wrong_omegas(cf, idx1[local_rows], idx2[local_cols],
-                                 tol=1e-4)
-            tol_mask &= ~wrong_om
-
-            n_new = tol_mask.sum()
-            if n_new > 0:
-                local_rows = local_rows[tol_mask]
-                local_cols = local_cols[tol_mask]
-        else:
-            n_new = len(local_rows)
-        if n_new == 0:
-            _print('  step {i}/{n}  cutoff={c:.4f}  -> 0 pairs after filtering'.format(
-                i=i+1, n=n_steps, c=dist_cutoff))
-            continue
-
-        # -- map local indices into global cf indices
-        cf_idx1 = cur_idx1[local_rows]
-        cf_idx2 = cur_idx2[local_cols]
-        pos1    = np.searchsorted(idx1, cf_idx1)
-        pos2    = np.searchsorted(idx2, cf_idx2)
-
-        partner1[pos1] = cf_idx2
-        free1[pos1]    = False
-        free2[pos2]    = False
-
-        n_paired_so_far = (~free1).sum()
-        _print('  step {i}/{n}  cutoff={c:.4f}  -> +{new} pairs'.format(
-            i=i+1, n=n_steps, c=dist_cutoff, new=n_new))
-        _print(_progress_bar(n_paired_so_far, n_total))
-
-    # -- 3. Assemble output --------------------------------------------
-    _section('OUTPUT')
-
-    paired_mask = ~free1
-    n_pairs = paired_mask.sum()             
-    _print('Total pairs found : {} / {}'.format(n_pairs, n_total))
-    _print(_progress_bar(n_pairs, n_total))
-
-
-    # relaxed filter_mode: apply tolerance filters once after loop
-    tol_mask = _filter_pairs_physical(
-            cf, idx1[paired_mask], partner1[paired_mask],
-            pair_type, tol_gv, tol_eta, tol_logI)
-        
-    wrong_om = _wrong_omegas(cf, idx1[paired_mask], partner1[paired_mask],
-                                 tol=1e-4)
-    tol_mask &= ~wrong_om
-        
-    n_pairs = tol_mask.sum()
-    idx1_paired = idx1[paired_mask][tol_mask]
-    idx2_paired = partner1[paired_mask][tol_mask]
-            
-    _print('Applying final tolerance filters')
-    _print('Total pairs after filtering : {} / {}'.format(n_pairs, n_total))
-    _print(_progress_bar(n_pairs, n_total))
-        
+    rows = np.concatenate([r0, r1])
+    cols = np.concatenate([c0, c1])
+    n_pairs = len(rows)
+    _print('  Total pairs : {} / {}  ({:.1f} s)'.format(
+        n_pairs, n_total, _perf_counter() - t_start))
     if n_pairs < 1:
         _print('  WARNING: No pairs found -- returning empty output.')
-        result = {'idx'      : np.array([], dtype=int),
-                  'pair_id'  : np.array([], dtype=int),
-                  'd_gv'     : np.array([], dtype=float)}
-        return result
+        return empty
 
-    local_ids   = np.arange(n_pairs)
+    idx1_paired = idx1[rows]
+    idx2_paired = idx2[cols]
+    dist = np.sqrt(((space1[rows] - space2[cols])**2).sum(axis=1))
+    d_gv, _, _ = _physical_pair_distance(cf, idx1_paired, idx2_paired, pair_type)
+
     # interleave [ref0, partner0, ref1, partner1, ...]
-    idx_out    = np.empty(2 * n_pairs, dtype=int)
-    pid_out    = np.empty(2 * n_pairs, dtype=int)
-    dgv_out    = np.empty(2 * n_pairs, dtype=float)
-    d_gv, _, _ = _physical_pair_distance(cf,idx1_paired,idx2_paired,pair_type)
-    
-    idx_out[0::2]    = idx1_paired;  idx_out[1::2]    = idx2_paired
-    pid_out[0::2]    = local_ids;    pid_out[1::2]    = local_ids
-    dgv_out[0::2]    = d_gv     ;    dgv_out[1::2]    = d_gv
-        
-    _print('\n{}\n'.format('-' * 50))
+    local_ids = np.arange(n_pairs)
+    idx_out  = np.empty(2 * n_pairs, dtype=int)
+    pid_out  = np.empty(2 * n_pairs, dtype=int)
+    dgv_out  = np.empty(2 * n_pairs, dtype=float)
+    dist_out = np.empty(2 * n_pairs, dtype=float)
+    idx_out[0::2]  = idx1_paired;  idx_out[1::2]  = idx2_paired
+    pid_out[0::2]  = local_ids;    pid_out[1::2]  = local_ids
+    dgv_out[0::2]  = d_gv;         dgv_out[1::2]  = d_gv
+    dist_out[0::2] = dist;         dist_out[1::2] = dist
 
-    result = {'idx'    : idx_out,
-              'pair_id': pid_out,
-              'd_gv'   : dgv_out}
-    
-    return result
+    return {'idx'    : idx_out,
+            'pair_id': pid_out,
+            'd_gv'   : dgv_out,
+            'dist'   : dist_out}
 
 
-def _worker_run_pairing(args):
+def _worker_match_pairs(args):
     """ Module-level worker function for parallelised chunk pairing """
-    pid, idx1, idx2, pair_type, filter_mode, weights, \
-        tol_gv, tol_eta, tol_logI, n_steps, t_max, verbose = args
-    
-    out = _run_pairing(
-        _shared_cf,
-        idx1, idx2,
-        pair_type=pair_type,
-        filter_mode=filter_mode,
-        weights=weights,
-        tol_gv=tol_gv,
-        tol_eta=tol_eta,
-        tol_logI=tol_logI,
-        n_steps=n_steps,
-        t_max=t_max,
-        verbose=verbose)
+    pid, idx1, idx2, pair_type, kwargs = args
+    out = match_pairs(_shared_cf, idx1, idx2, pair_type=pair_type, **kwargs)
     return pid, out
 
 def _worker_initializer():
@@ -1910,18 +1829,74 @@ def get_pairs(cf, pair_type='omega'):
     return idx1, idx2
     
 
+def _pair_angle_distance(cf, idx1, idx2, pair_type='omega'):
+    """
+    Distance in two-theta and omega between matched pairs (degrees).
+
+    d_tth   = |tth1 - tth2|
+    d_omega = |omega2 - omega1 - expected|, wrapped to [0, 180], with
+        omega pairs      : expected = 180
+        eta pairs        : expected = s * sign(eta1) * D
+        horizontal pairs : expected = 180 + s * sign(eta1) * D
+    where D = 2 arcsin( sin(theta) / sqrt(1 - cos^2(theta) cos^2(eta1)) ),
+    theta, eta1 are taken from the peak idx1 and s is the omegasign parameter
+    of cf (1 if missing). The relation holds for wedge = chi = 0; with a
+    wedge or chi it is an approximation.
+
+    For 2D peaks off the rotation axis, two-theta differs between the two
+    peaks of a pair (parallax, see locate_omega_pairs), so d_tth is not zero
+    for true pairs.
+
+    Returns
+    -------
+    d_tth, d_omega
+    """
+    d_tth = np.abs(cf.tth[idx1] - cf.tth[idx2])
+    domega = cf.omega[idx2] - cf.omega[idx1]
+    if pair_type == 'omega':
+        expected = 180.
+    else:
+        try:
+            s = float(cf.parameters.get('omegasign'))
+        except (AttributeError, KeyError, TypeError, ValueError):
+            s = 1.
+        th  = np.radians(cf.tth[idx1] / 2.)
+        ceta = np.cos(np.radians(cf.eta[idx1]))
+        D = 2 * np.degrees(np.arcsin(
+            np.sin(th) / np.sqrt(1. - (np.cos(th) * ceta)**2)))
+        expected = s * np.sign(cf.eta[idx1]) * D
+        if pair_type == 'horizontal':
+            expected = expected + 180.
+    d_omega = np.abs(_wrap_eta(domega - expected))
+    return d_tth, d_omega
+
+
 def get_pair_distances(cf, pair_type='omega'):
     """
-    Physical distance in g-vector norm, eta and log(intensity) between matched pairs.
+    Distances between the two peaks of each matched pair.
 
     Returns 
     ---------
-    distances    : dict with keys 'd_gvec', 'd_eta', 'd_logI'
+    distances    : dict with keys
+        'd_g_norm'   : | |g1| - |g2| |  (Angstrom^-1)
+        'd_g_ang'    : angle between g1 and the expected mate direction,
+                       -g2 (g2 for horizontal pairs)  (degrees)
+        'd_eta'      : deviation from the expected eta of the mate  (degrees)
+        'd_tth'      : |tth1 - tth2|  (degrees)
+        'd_omega'    : deviation from the expected omega of the mate  (degrees),
+                       see _pair_angle_distance
+        'd_log_ints' : |log10(I1) - log10(I2)|
     (idx1, idx2) : index positions of pairs in cf
     """
     idx1, idx2 = get_pairs(cf, pair_type)
-    d_gv, d_eta, d_logI = _physical_pair_distance(cf, idx1, idx2, pair_type=pair_type)
-    return {'d_gv': d_gv, 'd_eta':d_eta, 'd_logI':d_logI}, (idx1, idx2)
+    _, d_eta, d_logI = _physical_pair_distance(cf, idx1, idx2, pair_type=pair_type)
+    d_g_ang, _ = _gvec_angle_and_dnorm(cf, idx1, idx2, pair_type=pair_type)
+    n1 = np.sqrt(cf.gx[idx1]**2 + cf.gy[idx1]**2 + cf.gz[idx1]**2)
+    n2 = np.sqrt(cf.gx[idx2]**2 + cf.gy[idx2]**2 + cf.gz[idx2]**2)
+    d_tth, d_omega = _pair_angle_distance(cf, idx1, idx2, pair_type=pair_type)
+    dists = {'d_g_norm': np.abs(n1 - n2), 'd_g_ang': d_g_ang, 'd_eta': d_eta,
+             'd_tth': d_tth, 'd_omega': d_omega, 'd_log_ints': d_logI}
+    return dists, (idx1, idx2)
 
     
 def plot_pair_distances(cf, pair_type='omega', bins=50, log_scale=False, **kwargs):
@@ -1939,25 +1914,29 @@ def plot_pair_distances(cf, pair_type='omega', bins=50, log_scale=False, **kwarg
         
     # -- plot -------------------------------------------------------------
     import matplotlib.pyplot as plt   # not at import: needs a backend
-    fig, axes = plt.subplots(1, 3, figsize=(12, 4))
+    fig, axes = plt.subplots(2, 3, figsize=(14, 8))
     fig.suptitle(
         '{} pair distance distributions  (N={} pairs)'.format(
-            pair_type, len(dists['d_gv']) // 2),
+            pair_type, len(dists['d_g_norm'])),
         fontsize=12, fontweight='bold')
 
     datasets = [
-        (dists['d_gv']  ,   r'gvec distance',             'steelblue'),
-        (dists['d_eta'] ,  r'$\Delta\eta$ ($^\circ$)',    'darkorange'),
-        (dists['d_logI'], r'$\Delta \log_{10}(\rm{Ints})$', 'seagreen')]
+        (dists['d_g_norm'],   r'$\Delta|g|$ ($\AA^{-1}$)',        'steelblue'),
+        (dists['d_g_ang'],    r'g angle ($^\circ$)',               'royalblue'),
+        (dists['d_eta'],      r'$\Delta\eta$ ($^\circ$)',          'darkorange'),
+        (dists['d_tth'],      r'$\Delta 2\theta$ ($^\circ$)',      'purple'),
+        (dists['d_omega'],    r'$\Delta\omega$ from expected ($^\circ$)', 'firebrick'),
+        (dists['d_log_ints'], r'$\Delta \log_{10}(\rm{Ints})$',    'seagreen')]
 
-    for ax, (data, xlabel, color) in zip(axes, datasets):
+    for ax, (data, xlabel, color) in zip(axes.flat, datasets):
         finite = data[np.isfinite(data)]
         ax.hist(finite, bins=bins, color=color, alpha=0.8,
                 edgecolor='white', linewidth=0.4)
         ax.axvline(np.median(finite), color='k', lw=1.5, ls='--',
-                   label='median={:.3f}'.format(np.median(finite)))
+                   label='median={:.3g}'.format(np.median(finite)))
         ax.axvline(np.mean(finite),   color='k', lw=1.0, ls=':',
-                   label='mean={:.3f}'.format(np.mean(finite)))
+                   label='mean={:.3g}'.format(np.mean(finite)))
+        ax.ticklabel_format(axis='x', style='sci', scilimits=(-2, 2))
         ax.set_xlabel(xlabel, fontsize=11)
         ax.set_ylabel('counts', fontsize=10)
         ax.legend(fontsize=9)
@@ -1993,7 +1972,8 @@ def locate_eta_pairs(cf, pairs, ds=None, y0=0.):
     R = np.transpose(((-so[i1], -co[i1]),
                       (-so[i2], -co[i2])), axes=(2, 0, 1))
 
-    sx_pairs, sy_pairs = np.linalg.solve(R, y).T
+    # numpy >= 2 needs a stack of column vectors (N, 2, 1), not (N, 2)
+    sx_pairs, sy_pairs = np.linalg.solve(R, y[..., np.newaxis])[..., 0].T
 
     # -- write into cf. Overwrite pre-existing sx, sy
     sx = np.full(cf.nrows, np.nan)
@@ -2017,19 +1997,19 @@ def locate_omega_pairs(cf, pairs, ds=None, y0=None):
     For omega-pairs the linear system used in 'locate_eta_pairs' is near-singular
     (paired peaks are ~180 degrees apart in omega), so the position is recovered from
     two-theta and dty:
-    dx  : x-shift from rotation centre, derived from tth asymmetry
-    ylab: y-shift in lab frame, taken as dty - y0
-    Then rotate (dx, ylab) back into sample coordinates using omega.
+    xlab: source position along the beam, from the tth asymmetry. A source
+          closer to the detector (xlab > 0) gives the smaller apparent tth.
+    ylab: y0 - dty, the rotated sample y of a source sitting in the beam
+          (see sinograms.geometry.lab_to_sample with ly = 0)
+    Then rotate (xlab, ylab) back into sample coordinates using omega.
     xlab, ylab and omega are averaged to make sure both peaks in each pair have the same (sx, sy) coordinates
+    y0 is not needed: dty_1 - y0 = -(dty_2 - y0) for the two peaks of a pair,
+    so only dty_1 - dty_2 is used. The y0 argument is kept for compatibility.
     """
     i1, i2 = pairs
     L = cf.parameters.get('distance')
     if ds is not None and ds.dtymotor == 'diffty':    # diffty is in mm on TDXRD sation
         L /= 1000
-    if hasattr(ds, 'y0'):
-        y0 = ds.y0
-    elif y0 is None:
-        y0 = 0.5 * (ds.ymax + ds.ymin)
 
     # check tth has not been updated before. otherwise, relocation will fail
     if np.allclose(cf.tth[i1], cf.tth[i2]):
@@ -2046,9 +2026,9 @@ def locate_omega_pairs(cf, pairs, ds=None, y0=None):
 
     # -- ylab from averaged dty -- 
     dy   = (cf.dty[i1] - cf.dty[i2]) / 2                      
-    # i1 sees +dx, +dy;  i2 sees -dx, -dy
-    xlab_i1 =  dx;   xlab_i2 = -dx
-    ylab_i1 = y0 + dy;  ylab_i2 = y0 - dy
+    # i1 source is at xlab = -dx, ylab = y0 - dty_1 = -dy;  i2 at +dx, +dy
+    xlab_i1 = -dx;   xlab_i2 =  dx
+    ylab_i1 = -dy;   ylab_i2 =  dy
 
     # -- averaged rotation matrix 
     r  = np.radians(cf.omega)
@@ -2103,7 +2083,7 @@ def update_geometry_fpairs(cf, ds=None, add_xyz_lab=False, relocate_pairs=True):
    -  cf : ImageD11 ColumnFile 
    -  ds : ImageD11.sinogram dataset (optional).
    -  add_xyz_lab : bool, optional. Add corrected lab-frame coordinates to cf
-   - relocate_fpairs
+   - relocate_pairs : bool, optional. Add 'sx', 'sy' from locate_omega_pairs
     """
     if cf.parameters is None:
         raise ValueError(
