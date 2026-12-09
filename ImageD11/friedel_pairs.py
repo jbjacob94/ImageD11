@@ -1005,183 +1005,97 @@ class FriedelPairIndexer:
     
     def match_quadruplets(self):
         """
-        Find quadruplets of peaks satisfying the full Friedel relation in both
-        the omega and eta pairing directions.
+        Group paired peaks into quadruplets: the 4 reflections of one +-(hkl)
+        family over 360 degrees, i.e. g at omega_a, its horizontal mate g at
+        omega_b, and -g at omega_a + 180 and omega_b + 180.
 
-        A valid quadruplet is a 2x2 block in the (omega_pair_id, eta_pair_id)
-        grid:
+        The 4 peaks are linked by the three pair types: each type pairs them
+        two by two (omega, eta and horizontal pairs are three disjoint
+        matchings of the same 4 peaks). Two pair types are enough to close the
+        4-cycle; the third one, when present, checks the diagonals.
 
-                  eta_pair A    eta_pair B
-        omega_pair 0:  peak p00  ,  peak p01
-        omega_pair 1:  peak p10  ,  peak p11
+        Uses every pair type found in self.cf ('omega_pair_id', 'eta_pair_id',
+        'horizontal_pair_id'); at least two are needed. Candidate quadruplets
+        come from the 4-cycles of each combination of two pair types. A peak
+        can end up in two candidates when the pair types disagree; conflicts
+        are resolved greedily: first the candidates confirmed by the most pair
+        types, then the smallest g-vector spread (see _quadruplet_spread), and
+        a candidate is kept only if its 4 peaks are still free.
 
-        match_friedel_pairs(_by_chunks) must have been run first for both
-        omega and eta pairs so that 'omega_pair_id' and 'eta_pair_id' columns exist in self.cf.
-
-        Writes a new column 'quadruplet_id' to self.cf:
+        Writes a column 'quadruplet_id' to self.cf:
             -1  : peak not part of any quadruplet
             k   : peak belongs to quadruplet k  (each value appears exactly 4 times)
 
         Returns
         -------
-        quadruplets : (M, 4) int array
-                      Each row is [p_om0_eta0, p_om0_eta1, p_om1_eta0, p_om1_eta1]
-                      with cf-level indices, arranged as the 2x2 block read row-major.
+        quadruplets : (M, 4) int array of cf indices. Each row is
+                      [p, omega mate of p, eta mate of p, horizontal mate of p]
+                      where p is the lowest index of the 4. The mates are those
+                      expected from the Friedel relations, so a mate is in its
+                      column even if that pair type was not matched.
         """
         cf = self.cf
-
-        # -- 0. Sanity checks --------------------------------------------------
-        for col in ('omega_pair_id', 'eta_pair_id'):
-            if col not in cf.titles:
-                raise RuntimeError(
-                    "'{}' column not found. "
-                    "Run match_{}_pairs() first.".format(col, col.split('_')[0]))
-
-        om_col  = cf.getcolumn('omega_pair_id')   # (nrows,)
-        eta_col = cf.getcolumn('eta_pair_id')     # (nrows,)
-
-        # -- 1. Select peaks that belong to both an omega- and an eta-pair -----
         self.logger.info('--- QUADRUPLET SEARCH ---')
 
-        both_mask  = (om_col > -1) & (eta_col > -1)
-        n_both     = both_mask.sum()
-        self.logger.info('  Peaks with both omega- and eta-pair id : %d/%d',
-            n_both, cf.nrows)
+        # -- 0. Pair types present ---------------------------------------------
+        types = [pt for pt in _QUAD_PAIR_TYPES if pt + '_pair_id' in cf.titles]
+        if len(types) < 2:
+            raise RuntimeError(
+                'Quadruplets need at least two pair types, found: {}. Run '
+                'match_friedel_pairs(_by_chunks) for omega, eta or horizontal '
+                'pairs first.'.format(types))
+        self.logger.info('  Pair types used : %s', ', '.join(types))
+        mates = dict((pt, _pair_mates(cf, pt)) for pt in types)
 
-        if n_both == 0:
-            self.logger.warning('  no doubly-paired peaks found -- returning empty.')
-            cf.addcolumn(np.full(cf.nrows, -1, dtype=int), 'quadruplet_id')
-            return np.empty((0, 4), dtype=int)
+        # -- 1. Candidates: 4-cycles of each combination of two pair types -----
+        cands = []
+        for i, ta in enumerate(types):
+            for tb in types[i + 1:]:
+                quads = _quadruplet_cycles(mates[ta], mates[tb], ta, tb)
+                self.logger.info('  4-cycles %s + %s : %d', ta, tb, len(quads))
+                cands.append(quads)
+        cands = np.concatenate(cands, axis=0)
+        # the same quadruplet is found by every combination that closes it
+        cands = np.unique(cands, axis=0)
+        n_cand = len(cands)
+        self.logger.info('  Unique candidates : %d', n_cand)
 
-        cf_indices = np.where(both_mask)[0]           # global cf positions
-        om_ids     = om_col[cf_indices]               # omega_pair_id for each
-        eta_ids    = eta_col[cf_indices]              # eta_pair_id   for each
+        # -- 2. Quality: number of pair types consistent, g-vector spread ------
+        n_links = np.zeros(n_cand, dtype=int)
+        for pt in types:
+            n_links += _quadruplet_links(cands, mates[pt], pt)
+        spread = _quadruplet_spread(cf, cands)
+        for k in range(2, len(types) + 1):
+            self.logger.info('  Candidates confirmed by %d pair types : %d',
+                             k, (n_links == k).sum())
 
-        # -- 2. Build signature: omega_pair_id -> frozenset({eta_a, eta_b}) ----
-        # sort by om_id so peers are adjacent
-        sort_om      = np.argsort(om_ids, kind='stable')
-        om_sorted    = om_ids[sort_om]
-        eta_sorted   = eta_ids[sort_om]
-        cf_sorted    = cf_indices[sort_om]
-        
-        unique_om, counts_om = np.unique(om_sorted, return_counts=True)
+        # -- 3. Resolve conflicts (peaks shared by two candidates) -------------
+        order = np.lexsort((spread, -n_links))
+        keep = _greedy_disjoint(cands[order], cf.nrows)
+        quad_arr = cands[order][keep]
+        quad_arr = quad_arr[np.argsort(quad_arr[:, 0], kind='stable')]
+        n_quads = len(quad_arr)
+        if n_quads < n_cand:
+            self.logger.info('  NOTE: %d candidate(s) dropped (peaks shared '
+                             'with a better quadruplet)', n_cand - n_quads)
 
-        # keep only omega-pairs where exactly 2 doubly-paired peaks exist
-        valid_om_mask = counts_om == 2
-        if not valid_om_mask.all():
-            self.logger.info('  NOTE: %d omega-pair(s) skipped '
-                   '(do not have exactly 2 doubly-paired peaks)',
-                   (~valid_om_mask).sum())
-
-        unique_om = unique_om[valid_om_mask]
-
-        # positions of the two peers in the sorted arrays
-        starts = np.searchsorted(om_sorted, unique_om, side='left')   # (K,)
-
-        eta_a   = eta_sorted[starts]        # eta_pair_id of first  peer
-        eta_b   = eta_sorted[starts + 1]   # eta_pair_id of second peer
-        cf_a    = cf_sorted[starts]         # cf index    of first  peer
-        cf_b    = cf_sorted[starts + 1]    # cf index    of second peer
-
-        # discard degenerate cases (both peers share the same eta-pair)
-        degenerate   = eta_a == eta_b
-        if degenerate.any():
-            self.logger.info('  NOTE: %d omega-pair(s) skipped '
-                   '(both peaks share the same eta_pair_id)',
-                   degenerate.sum())
-
-        keep         = ~degenerate
-        unique_om    = unique_om[keep]
-        eta_a        = eta_a[keep];   eta_b  = eta_b[keep]
-        cf_a         = cf_a[keep];    cf_b   = cf_b[keep]
-
-        # canonical signature: always store the smaller eta_id first
-        swap         = eta_a > eta_b
-        eta_a[swap], eta_b[swap] = eta_b[swap].copy(), eta_a[swap].copy()
-        cf_a[swap],  cf_b[swap]  = cf_b[swap].copy(),  cf_a[swap].copy()
-
-        # -- 3. Group omega-pairs by their (eta_a, eta_b) signature -----------
-        #
-        #  Encode the pair of eta ids as a single 64-bit integer for fast
-        #  sorting/grouping (safe as long as eta_pair_id < 2^31 ~ 2 billion).
-        # ---------------------------------------------------------------------
-        max_eta_id  = int(eta_col.max()) + 1
-        signature   = eta_a.astype(np.int64) * max_eta_id + eta_b.astype(np.int64)
-        sort_sig    = np.argsort(signature, kind='stable')
-        sig_sorted  = signature[sort_sig]
-        om_s        = unique_om[sort_sig]
-        cf_a_s      = cf_a[sort_sig]
-        cf_b_s      = cf_b[sort_sig]
-
-        # find runs of identical signatures -> same (eta_a,eta_b)
-        boundaries  = np.flatnonzero(np.diff(sig_sorted)) + 1
-        run_starts  = np.concatenate([[0], boundaries])
-        run_ends    = np.concatenate([boundaries, [len(sig_sorted)]])
-        run_lengths = run_ends - run_starts
-
-        n_groups    = (run_lengths >= 2).sum()
-        self.logger.info('  Omega-pair groups sharing an eta signature : %d', n_groups)
-
-        # -- 4. Emit quadruplets -----------------------------------------------
-        quadruplet_list = []
-
-        for rs, rl in zip(run_starts, run_lengths):
-            if rl < 2:
-                continue                        # singleton -- no match
-
-            # take pairs within the group; warn if group > 2 (ambiguous)
-            if rl > 2:
-                self.logger.debug('  NOTE: signature group of size %d -- '
-                       'taking first pair only.', rl)
-
-            # take the first two omega-pairs in the group
-            i0, i1 = rs, rs + 1
-
-            # recover the 4 cf indices arranged as the 2x2 block:
-            # row 0: omega-pair om_s[i0]  -> (cf_a_s[i0], cf_b_s[i0])
-            # row 1: omega-pair om_s[i1]  -> (cf_a_s[i1], cf_b_s[i1])
-            # columns correspond to eta_a and eta_b (same for both rows)
-            quadruplet_list.append([
-                cf_a_s[i0], cf_b_s[i0],
-                cf_a_s[i1], cf_b_s[i1]])
-
-        # -- 5. Write quadruplet_id column -------------------------------------
-        quad_arr = np.array(quadruplet_list, dtype=int)   # (M, 4)
-        n_quads  = len(quad_arr)
-
+        # -- 4. Write quadruplet_id column -------------------------------------
         quad_id_col = np.full(cf.nrows, -1, dtype=int)
-
-        if n_quads > 0:
-            flat_indices = quad_arr.ravel()                      # (4*M,)
-            flat_ids     = np.repeat(np.arange(n_quads), 4)     # [0,0,0,0,1,1,1,1,...]
-            quad_id_col[flat_indices] = flat_ids
-
+        quad_id_col[quad_arr.ravel()] = np.repeat(np.arange(n_quads), 4)
         if 'quadruplet_id' in cf.titles:
             cf.getcolumn('quadruplet_id')[:] = quad_id_col
         else:
             cf.addcolumn(quad_id_col, 'quadruplet_id')
 
-        # -- 6. Validation -----------------------------------------------------
-        self.logger.info('--- VALIDATION ---')
-
-        assigned = quad_id_col[quad_id_col > -1]
-        if len(assigned) > 0:
-            counts     = np.bincount(assigned)
-            bad        = (counts != 4).sum()
-            if bad:
-                self.logger.warning('  %d quadruplet_id(s) do not appear '
-                       'exactly 4 times.', bad)
-            else:
-                self.logger.info('  OK: all quadruplet_ids appear exactly 4 times.')
-
-        n_peaks_in  = len(flat_indices) if n_quads > 0 else 0
-        I_total     = cf.sum_intensity.sum()
-        I_quad      = cf.sum_intensity[quad_id_col > -1].sum() if n_quads > 0 else 0.0
-
+        # -- 5. Summary --------------------------------------------------------
+        n_peaks_in = 4 * n_quads
+        I_total    = cf.sum_intensity.sum()
+        I_quad     = cf.sum_intensity[quad_id_col > -1].sum()
         self.logger.info('  Quadruplets found : %d', n_quads)
         self.logger.info('  Peaks assigned    : %d / %d (%.1f%%)',
-            n_peaks_in, cf.nrows, 100.0 * n_peaks_in / cf.nrows)
-        self.logger.info('  Intensity covered : %.1f%%', 100.0 * I_quad / I_total)
+            n_peaks_in, cf.nrows, 100.0 * n_peaks_in / max(cf.nrows, 1))
+        self.logger.info('  Intensity covered : %.1f%%',
+            100.0 * I_quad / I_total if I_total > 0 else 0.0)
 
         return quad_arr
 
@@ -1810,6 +1724,91 @@ def _worker_initializer():
     import numba
     numba.get_num_threads()  # forces TBB reinit in the child
     
+# ---------------------------------------------
+# Quadruplet helpers
+# ---------------------------------------------
+# pair types in the column order of the quadruplet array (column 0 is the peak)
+_QUAD_PAIR_TYPES = ('omega', 'eta', 'horizontal')
+# expected sign of g relative to the peak in column 0
+_QUAD_GSIGN = np.array([1., -1., -1., 1.])
+
+
+def _pair_mates(cf, pair_type):
+    """ (nrows,) array: index of the pair_type mate of each peak, -1 if none """
+    mate = np.full(cf.nrows, -1, dtype=np.intp)
+    idx1, idx2 = get_pairs(cf, pair_type)
+    mate[idx1] = idx2
+    mate[idx2] = idx1
+    return mate
+
+
+def _follow(mate, idx):
+    """ mate[idx], -1 where idx is -1 """
+    out = np.full(len(idx), -1, dtype=np.intp)
+    ok = idx > -1
+    out[ok] = mate[idx[ok]]
+    return out
+
+
+def _quadruplet_cycles(mate_a, mate_b, type_a, type_b):
+    """
+    4-cycles p -a- x -b- y -a- z -b- p of two pair types, one row per cycle.
+
+    In a quadruplet, the three pair types pair the 4 peaks in three different
+    ways, so x is the a-mate of p, z its b-mate and y its mate for the third
+    type. Returns an (M, 4) array in the column order of _QUAD_PAIR_TYPES, with
+    the lowest index of the 4 peaks in column 0.
+    """
+    p = np.arange(len(mate_a), dtype=np.intp)
+    x = _follow(mate_a, p)
+    y = _follow(mate_b, x)
+    z = _follow(mate_a, y)
+    w = _follow(mate_b, z)
+    ok = (w == p) & (x > -1) & (y > -1) & (z > -1)
+    ok &= (y != p) & (z != x)                 # 4 distinct peaks
+    ok &= (p < x) & (p < y) & (p < z)         # each cycle once
+    p, x, y, z = p[ok], x[ok], y[ok], z[ok]
+    third = [t for t in _QUAD_PAIR_TYPES if t not in (type_a, type_b)][0]
+    cols = {type_a: x, type_b: z, third: y}
+    return np.column_stack([p] + [cols[t] for t in _QUAD_PAIR_TYPES])
+
+
+def _quadruplet_links(quads, mate, pair_type):
+    """ bool (M,): pair_type pairs the 4 peaks as expected (both edges) """
+    c = 1 + _QUAD_PAIR_TYPES.index(pair_type)
+    # pair_type pairs column 0 with column c, and the two other columns together
+    o1, o2 = [i for i in (1, 2, 3) if i != c]
+    return (mate[quads[:, 0]] == quads[:, c]) & (mate[quads[:, o1]] == quads[:, o2])
+
+
+def _quadruplet_spread(cf, quads):
+    """
+    Spread of the 4 g-vectors of each quadruplet, after flipping -g to g:
+    rms distance to their mean, divided by the norm of the mean (no unit).
+    """
+    g = np.stack([cf.gx[quads], cf.gy[quads], cf.gz[quads]], axis=-1)  # (M,4,3)
+    g = g * _QUAD_GSIGN[None, :, None]
+    gmean = g.mean(axis=1)
+    rms = np.sqrt(((g - gmean[:, None, :])**2).sum(axis=-1).mean(axis=1))
+    return rms / np.maximum(np.sqrt((gmean * gmean).sum(axis=-1)), 1e-12)
+
+
+def _greedy_disjoint(quads, nrows):
+    """
+    bool (M,): keep a row if none of its peaks is in an earlier kept row.
+    Rows must be sorted best first.
+    """
+    count = np.bincount(quads.ravel(), minlength=nrows)
+    keep = (count[quads] == 1).all(axis=1)    # no conflict: always kept
+    used = np.zeros(nrows, dtype=bool)
+    for i in np.flatnonzero(~keep):
+        if not used[quads[i]].any():
+            keep[i] = True
+            used[quads[i]] = True
+    return keep
+
+
+
 # ---------------------------------------------
 #  Other tools to work with Friedel pairs
 # ---------------------------------------------

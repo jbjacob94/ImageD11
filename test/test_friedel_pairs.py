@@ -262,3 +262,33 @@ def test_locate_pairs(sim, folder, pair_type):
         dy = np.median(sy[i1][m] - cf.sy_true[i1][m])
         print(pair_type, 'grain', g, 'median offset', dx, dy)
         assert abs(dx) < YSTEP and abs(dy) < YSTEP
+
+
+def _quadruplet_ok(cf, q):
+    """bool (M,): the 4 peaks are [p, omega, eta, horizontal mate of p]"""
+    h = np.stack([cf.h, cf.k, cf.l], axis=1)
+    ok = (cf.grain[q] == cf.grain[q[:, :1]]).all(axis=1)
+    for c, s in ((1, -1), (2, -1), (3, 1)):
+        ok &= (h[q[:, c]] == s * h[q[:, 0]]).all(axis=1)
+    e = cf.eta_true
+    for c, pt in ((1, 'omega'), (2, 'eta'), (3, 'horizontal')):
+        ok &= np.abs(_wrap(e[q[:, c]] - EXPECTED[pt][1](e[q[:, 0]]))) < 0.5
+    return ok
+
+
+def test_quadruplets(sim, folder):
+    cf = sim.copy()
+    fpi = _indexer(cf, make_dataset(folder))
+    for pt in ('omega', 'eta'):
+        _quiet(fpi.match_friedel_pairs, pair_type=pt, doplot=False)
+    q2 = fpi.match_quadruplets()
+    _quiet(fpi.match_friedel_pairs, pair_type='horizontal', doplot=False)
+    q3 = fpi.match_quadruplets()
+    print('quadruplets: omega + eta', len(q2), ', all types', len(q3))
+    assert len(q2) > 0 and _quadruplet_ok(cf, q2).all()
+    assert len(q3) > len(q2) and _quadruplet_ok(cf, q3).all()
+    # disjoint, and each quadruplet_id written 4 times on its peaks
+    assert len(np.unique(q3)) == q3.size
+    qid = cf.quadruplet_id
+    assert (qid[q3] == np.arange(len(q3))[:, None]).all()
+    assert (qid > -1).sum() == q3.size

@@ -517,8 +517,8 @@ def match_friedel_pairs_pipeline(dsfile,
                 pt, FPIndexer, opts, cf_paired, ds,
                 use_chunks, dsfile, logger)
  
-        # -- match quadruplets if omega and eta pairs were run --
-        if 'omega' in pair_types and 'eta' in pair_types:
+        # -- match quadruplets if at least two pair types were run --
+        if len(set(pair_types) & set(('omega', 'eta', 'horizontal'))) >= 2:
             logger.info('Matching quadruplets...')
             try:
                 quads = FPIndexer.match_quadruplets()
