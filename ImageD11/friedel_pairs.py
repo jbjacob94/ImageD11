@@ -1993,7 +1993,8 @@ def locate_eta_pairs(cf, pairs, ds=None, y0=0.):
     R = np.transpose(((-so[i1], -co[i1]),
                       (-so[i2], -co[i2])), axes=(2, 0, 1))
 
-    sx_pairs, sy_pairs = np.linalg.solve(R, y).T
+    # numpy >= 2 needs a stack of column vectors (N, 2, 1), not (N, 2)
+    sx_pairs, sy_pairs = np.linalg.solve(R, y[..., np.newaxis])[..., 0].T
 
     # -- write into cf. Overwrite pre-existing sx, sy
     sx = np.full(cf.nrows, np.nan)
@@ -2017,19 +2018,19 @@ def locate_omega_pairs(cf, pairs, ds=None, y0=None):
     For omega-pairs the linear system used in 'locate_eta_pairs' is near-singular
     (paired peaks are ~180 degrees apart in omega), so the position is recovered from
     two-theta and dty:
-    dx  : x-shift from rotation centre, derived from tth asymmetry
-    ylab: y-shift in lab frame, taken as dty - y0
-    Then rotate (dx, ylab) back into sample coordinates using omega.
+    xlab: source position along the beam, from the tth asymmetry. A source
+          closer to the detector (xlab > 0) gives the smaller apparent tth.
+    ylab: y0 - dty, the rotated sample y of a source sitting in the beam
+          (see sinograms.geometry.lab_to_sample with ly = 0)
+    Then rotate (xlab, ylab) back into sample coordinates using omega.
     xlab, ylab and omega are averaged to make sure both peaks in each pair have the same (sx, sy) coordinates
+    y0 is not needed: dty_1 - y0 = -(dty_2 - y0) for the two peaks of a pair,
+    so only dty_1 - dty_2 is used. The y0 argument is kept for compatibility.
     """
     i1, i2 = pairs
     L = cf.parameters.get('distance')
     if ds is not None and ds.dtymotor == 'diffty':    # diffty is in mm on TDXRD sation
         L /= 1000
-    if hasattr(ds, 'y0'):
-        y0 = ds.y0
-    elif y0 is None:
-        y0 = 0.5 * (ds.ymax + ds.ymin)
 
     # check tth has not been updated before. otherwise, relocation will fail
     if np.allclose(cf.tth[i1], cf.tth[i2]):
@@ -2046,9 +2047,9 @@ def locate_omega_pairs(cf, pairs, ds=None, y0=None):
 
     # -- ylab from averaged dty -- 
     dy   = (cf.dty[i1] - cf.dty[i2]) / 2                      
-    # i1 sees +dx, +dy;  i2 sees -dx, -dy
-    xlab_i1 =  dx;   xlab_i2 = -dx
-    ylab_i1 = y0 + dy;  ylab_i2 = y0 - dy
+    # i1 source is at xlab = -dx, ylab = y0 - dty_1 = -dy;  i2 at +dx, +dy
+    xlab_i1 = -dx;   xlab_i2 =  dx
+    ylab_i1 = -dy;   ylab_i2 =  dy
 
     # -- averaged rotation matrix 
     r  = np.radians(cf.omega)
