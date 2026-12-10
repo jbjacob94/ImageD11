@@ -1897,7 +1897,7 @@ def _pair_angle_distance(cf, idx1, idx2, pair_type='omega'):
     wedge or chi it is an approximation.
 
     For 2D peaks off the rotation axis, two-theta differs between the two
-    peaks of a pair (parallax, see locate_omega_pairs), so d_tth is not zero
+    peaks of a pair (parallax, see locate_pairs_parallax), so d_tth is not zero
     for true pairs.
 
     Returns
@@ -2001,121 +2001,329 @@ def plot_pair_distances(cf, pair_type='omega', bins=50, log_scale=False, **kwarg
     return fig, axes
 
 
-def locate_eta_pairs(cf, pairs, ds=None, y0=0.):
+# ---------------------------------------------
+#  Relocation of the diffraction source
+# ---------------------------------------------
+# Lab position of a source at sample position (sx, sy, sz) on omega frame w:
+#     R(w).(sx, sy, sz) + (0, dty - y0, 0),
+#     R(w) = ((cos w, -sin w, 0), (sin w, cos w, 0), (0, 0, 1))
+# (right handed rotation, as transform.compute_grain_origins). In
+# scanning-3DXRD the source is in the beam, at lab y = 0, which gives one
+# linear equation per peak:
+#     dty - y0 = -(sx sin w + sy cos w)
+# A box beam lights the whole sample, so dty says nothing about the position
+# and one pair cannot be located: use locate_quadruplets.
+
+# Known dty motors: length of one dty unit in the unit of the detector
+# distance (micron). Add other beamlines / motors here. Used by
+# guess_dty_unit_from_ds only: the locate functions take the unit as an
+# argument (dty_unit).
+DTY_MOTOR_UNITS = {
+    'dty': 1.,          # micron (ID11 NSCOPE station)
+    'diffty': 1000.,    # mm (ID11 TDXRD station)
+}
+
+
+def guess_dty_unit_from_ds(ds, default=1.):
     """
-    Fit the centre of mass position of eta-pairs and write results
-    back into cf as new columns 'sx' and 'sy'.
-    Works only for scanning-3DXRD. For Box-beam, the relocation problems 
-    has two more degrees of freedom and cannot be solved with only one pair. 
+    Length of one dty unit in the unit of the detector distance (micron),
+    from the dty motor name ds.dtymotor and the table DTY_MOTOR_UNITS.
+    Unknown or missing motor: warn and return default (dty in micron).
+    """
+    motor = getattr(ds, 'dtymotor', None) if ds is not None else None
+    if motor in DTY_MOTOR_UNITS:
+        return DTY_MOTOR_UNITS[motor]
+    logger.warning('dty motor %r not in DTY_MOTOR_UNITS: assuming dty_unit = '
+                   '%g (dty in the unit of the detector distance). Pass '
+                   'dty_unit or add the motor to DTY_MOTOR_UNITS.',
+                   motor, default)
+    return default
+
+
+def _resolve_y0(ds, y0):
+    """ y0 priority: argument, then ds.y0, then 0 """
+    if y0 is None and ds is not None:
+        y0 = getattr(ds, 'y0', None)
+    return 0. if y0 is None else y0
+
+
+def _write_sxy(cf, idx, values, names):
+    """ cf-length columns, NaN except on idx; overwrites existing columns """
+    out = []
+    for v, name in zip(values, names):
+        col = np.full(cf.nrows, np.nan)
+        for i in idx:
+            col[i] = v
+        if name in cf.titles:
+            cf.getcolumn(name)[:] = col
+        else:
+            cf.addcolumn(col, name)
+        out.append(col)
+    return out
+
+
+def locate_pairs_dty_omega(cf, pairs, ds=None, y0=None, min_det=1e-3):
+    """
+    Locate the source of eta-pairs and horizontal pairs from (dty, omega) of
+    the two peaks, and write the result into cf as columns 'sx' and 'sy'
+    (NaN for peaks that are not located).
+
+    Each peak gives one linear equation (scanning-3DXRD only: the source is in
+    the beam):
+        dty - y0 = -(sx sin(omega) + sy cos(omega))
+    and the two equations of a pair are solved exactly.
+
+    Not for box beam: dty does not constrain the position, and one pair has
+    too few equations (use locate_quadruplets). Not for omega-pairs either:
+    their two equations are the same (use locate_pairs_parallax).
+
+    Conditioning: the determinant of the system is sin(omega_1 - omega_2),
+    about sin(2theta) for both eta-pairs (domega ~ 2theta) and horizontal
+    pairs (domega ~ 180 + 2theta). The dty error (step, beam width) is
+    amplified by ~1/sin(2theta): x10 at 2theta = 6 deg. Pairs with
+    |det| < min_det get NaN.
 
     Parameters
     ----------
-    cf    : ImageD11 columnfile
-    pairs : (idx1, idx2) arrays of cf indices for each pair
-    y0    : float, beam centre offset
+    cf      : ImageD11 columnfile with dty and omega
+    pairs   : (idx1, idx2) arrays of cf indices for each pair
+    ds      : ImageD11.sinograms.dataset (optional), used for its y0
+    y0      : float, dty of the rotation axis. Priority: this argument, then
+              ds.y0, then 0.
+    min_det : float, smallest |sin(omega_1 - omega_2)| accepted
+
+    Returns
+    -------
+    sx, sy : cf-length arrays (same unit as dty)
     """
-    i1, i2 = pairs
-    r  = np.radians(cf.omega)
-    so = np.sin(r)
-    co = np.cos(r)
-
-    y = np.transpose((cf.dty[i1] - y0,
-                      cf.dty[i2] - y0))
-
-    R = np.transpose(((-so[i1], -co[i1]),
-                      (-so[i2], -co[i2])), axes=(2, 0, 1))
-
-    # numpy >= 2 needs a stack of column vectors (N, 2, 1), not (N, 2)
-    sx_pairs, sy_pairs = np.linalg.solve(R, y[..., np.newaxis])[..., 0].T
-
-    # -- write into cf. Overwrite pre-existing sx, sy
-    sx = np.full(cf.nrows, np.nan)
-    sy = np.full(cf.nrows, np.nan)
-    sx[i1] = sx_pairs;  sx[i2] = sx_pairs
-    sy[i1] = sy_pairs;  sy[i2] = sy_pairs
-
-    for name, col in (('sx', sx), ('sy', sy)):
-        cf.addcolumn(col, name)
-
+    i1, i2 = [np.asarray(i, dtype=np.intp) for i in pairs]
+    y0 = _resolve_y0(ds, y0)
+    r1 = np.radians(cf.omega[i1])
+    r2 = np.radians(cf.omega[i2])
+    # (sin w, cos w).(sx, sy) = y0 - dty, solved by Cramer's rule: no 2x2
+    # matrix stack (memory), and no LinAlgError on a singular pair
+    s1, c1, s2, c2 = np.sin(r1), np.cos(r1), np.sin(r2), np.cos(r2)
+    b1 = y0 - cf.dty[i1]
+    b2 = y0 - cf.dty[i2]
+    det = s1 * c2 - c1 * s2              # = sin(w1 - w2)
+    ok = np.abs(det) >= min_det
+    det = np.where(ok, det, np.nan)
+    sx_pairs = (b1 * c2 - c1 * b2) / det
+    sy_pairs = (s1 * b2 - b1 * s2) / det
+    if not ok.all():
+        logger.warning('locate_pairs_dty_omega: %d of %d pairs with '
+                       '|sin(domega)| < %g left as NaN',
+                       (~ok).sum(), len(ok), min_det)
+    sx, sy = _write_sxy(cf, (i1, i2), (sx_pairs, sy_pairs), ('sx', 'sy'))
     return sx, sy
 
 
-def locate_omega_pairs(cf, pairs, ds=None, y0=None):
+def locate_pairs_parallax(cf, pairs, ds=None, y0=None, dty_unit=1.):
     """
-    Fit the centre of mass position of omega-pairs and write results
-    back into cf as new columns 'sx' and 'sy'.
-    Works only for scanning-3DXRD. For Box-beam, the relocation problems 
-    has two more degrees of freedom and cannot be solved with only one pair. 
-    
-    For omega-pairs the linear system used in 'locate_eta_pairs' is near-singular
-    (paired peaks are ~180 degrees apart in omega), so the position is recovered from
-    two-theta and dty:
+    Locate the source of omega-pairs from the two-theta parallax, and write
+    the result into cf as columns 'sx' and 'sy' (NaN for peaks that are not
+    located). Works only for scanning-3DXRD: for box beam, the position has
+    two more degrees of freedom and one pair is not enough (use
+    locate_quadruplets).
+
+    For omega-pairs the dty system of 'locate_pairs_dty_omega' is singular
+    (paired peaks are ~180 degrees apart in omega), so the position is
+    recovered from two-theta and dty:
     xlab: source position along the beam, from the tth asymmetry. A source
           closer to the detector (xlab > 0) gives the smaller apparent tth.
     ylab: y0 - dty, the rotated sample y of a source sitting in the beam
           (see sinograms.geometry.lab_to_sample with ly = 0)
     Then rotate (xlab, ylab) back into sample coordinates using omega.
-    xlab, ylab and omega are averaged to make sure both peaks in each pair have the same (sx, sy) coordinates
-    y0 is not needed: dty_1 - y0 = -(dty_2 - y0) for the two peaks of a pair,
-    so only dty_1 - dty_2 is used. The y0 argument is kept for compatibility.
+    xlab, ylab and omega are averaged so both peaks of a pair get the same
+    (sx, sy).
+
+    The tth columns must be the raw ones (grain at the origin), not those
+    from update_geometry_fpairs. The result does not depend on y0:
+    dty_1 - y0 = -(dty_2 - y0) for the two peaks of a pair, so only
+    dty_1 - dty_2 is used. ds and y0 are kept for compatibility and are
+    not used.
+
+    dty_unit : float, length of one dty unit in the unit of the detector
+               distance. Default 1: dty in the same unit as the distance
+               (micron). Use 1000 for dty in mm, or
+               guess_dty_unit_from_ds(ds). (sx, sy) are returned in dty units.
     """
-    i1, i2 = pairs
-    L = cf.parameters.get('distance')
-    if ds is not None and ds.dtymotor == 'diffty':    # diffty is in mm on TDXRD sation
-        L /= 1000
+    i1, i2 = [np.asarray(i, dtype=np.intp) for i in pairs]
+    L = cf.parameters.get('distance') / dty_unit     # in dty units
 
     # check tth has not been updated before. otherwise, relocation will fail
-    if np.allclose(cf.tth[i1], cf.tth[i2]):
+    if len(i1) and np.allclose(cf.tth[i1], cf.tth[i2]):
         raise ValueError(
-            'Geometry has already been updated with omega pairs.'
-            'Trying to relocate peaks with updated tth will return inconsistent positions'
+            'Geometry has already been updated with omega pairs. '
+            'Trying to relocate peaks with updated tth will return inconsistent positions. '
             '(sx,sy) coordinates should already be in cf. If not, re-run update_geometry_fpairs to get correct peak relocation'
         )
-  
-    # -- dx from two-theta asymmetry -- 
+
+    # -- dx from two-theta asymmetry --
     tantth1 = np.tan(np.radians(cf.tth[i1]))
     tantth2 = np.tan(np.radians(cf.tth[i2]))
     dx      = L * (tantth1 - tantth2) / (tantth1 + tantth2)
 
-    # -- ylab from averaged dty -- 
-    dy   = (cf.dty[i1] - cf.dty[i2]) / 2                      
+    # -- ylab from averaged dty --
+    dy   = (cf.dty[i1] - cf.dty[i2]) / 2
     # i1 source is at xlab = -dx, ylab = y0 - dty_1 = -dy;  i2 at +dx, +dy
-    xlab_i1 = -dx;   xlab_i2 =  dx
-    ylab_i1 = -dy;   ylab_i2 =  dy
 
-    # -- averaged rotation matrix 
+    # -- averaged rotation (omega_2 ~ omega_1 + 180) --
     r  = np.radians(cf.omega)
     co, so = np.cos(r), np.sin(r)
-    co_av  = (co[i1] - co[i2]) / 2                            
-    so_av  = (so[i1] - so[i2]) / 2                           
+    co_av  = (co[i1] - co[i2]) / 2
+    so_av  = (so[i1] - so[i2]) / 2
 
-    # -- lab -> sample rotation ---
+    # -- lab -> sample rotation, for i1 (i2 gives the same result) --
     #   sx =  co_av * xlab + so_av * ylab
     #   sy = -so_av * xlab + co_av * ylab
-    sx_i1 =  co_av * xlab_i1 + so_av * ylab_i1    
-    sy_i1 = -so_av * xlab_i1 + co_av * ylab_i1    
+    sx_pairs = -co_av * dx - so_av * dy
+    sy_pairs =  so_av * dx - co_av * dy
 
-    sx_i2 = -co_av * xlab_i2 - so_av * ylab_i2    # (-R applied)
-    sy_i2 =  so_av * xlab_i2 - co_av * ylab_i2    
-
-    # sx_i1 == sx_i2 and sy_i1 == sy_i2 by construction -- average for numerical safety
-    sx_pairs = 0.5 * (sx_i1 + sx_i2)
-    sy_pairs = 0.5 * (sy_i1 + sy_i2)
-
-    # -- scatter into cf-length arrays ---
-    sx = np.full(cf.nrows, np.nan)
-    sy = np.full(cf.nrows, np.nan)
-    sx[i1] = sx_pairs;  sx[i2] = sx_pairs
-    sy[i1] = sy_pairs;  sy[i2] = sy_pairs
-
-    # -- write to cf --
-    for name, col in (('sx', sx), ('sy', sy)):
-        if name in cf.titles:
-            cf.getcolumn(name)[:] = col
-        else:
-            cf.addcolumn(col, name)
-
+    sx, sy = _write_sxy(cf, (i1, i2), (sx_pairs, sy_pairs), ('sx', 'sy'))
     return sx, sy
+
+
+# old names, kept for compatibility
+locate_eta_pairs = locate_pairs_dty_omega
+locate_omega_pairs = locate_pairs_parallax
+
+
+def locate_quadruplets(cf, quads, ds=None, y0=None, use_dty=None,
+                       dty_unit=1., block_size=100000):
+    """
+    Locate the source of each quadruplet (see
+    FriedelPairIndexer.match_quadruplets) by least squares, and write the
+    result into cf as columns 'sx', 'sy', 'sz' and 'quad_residual' (NaN for
+    peaks that are not in a quadruplet). Works for box beam and for
+    scanning-3DXRD: this is the 4-peak version of the translation fit of
+    fitgrain, with the ray directions given by the Friedel symmetry.
+
+    Rays: peak i is seen at the lab point x_i on the detector (raw sc, fc).
+    Its direction d_i comes from its omega-pair, as in update_geometry_fpairs:
+    the two omega-pairs of a quadruplet are [p, omega mate] and
+    [eta mate, horizontal mate]. The source is at the lab point
+        o_i(t) = R(omega_i).t + (0, dty_i - y0, 0),   t = (sx, sy, sz)
+    and the fit minimises the perpendicular distance of o_i(t) to each ray:
+        sum_i | P_i (o_i(t) - x_i) |^2,    P_i = I - d_i d_i^T
+    For scanning-3DXRD (use_dty), each peak adds the beam equation
+    (o_i(t))_y = 0, i.e. the dty system of locate_pairs_dty_omega.
+
+    Limits: the ray directions are exact for an untilted detector only
+    (see friedel_pairs.md); wedge and chi are taken as 0. The position along
+    the beam comes from the parallax between rays ~2theta apart, so it is
+    less precise than the transverse ones.
+
+    Parameters
+    ----------
+    cf      : ImageD11 columnfile with parameters, sc/fc (or xc/yc), omega,
+              and dty for scanning data
+    quads   : (M, 4) int array of cf indices, as returned by
+              match_quadruplets: [p, omega mate, eta mate, horizontal mate]
+    ds      : ImageD11.sinograms.dataset (optional), for its y0
+    y0      : float, dty of the rotation axis. Priority: this argument, then
+              ds.y0, then 0. For box beam, y0 is the dty of the
+              measurement (or leave cf without a dty column).
+    use_dty : bool, add the beam equations (scanning-3DXRD). Default: True
+              when cf has a dty column that varies, else False.
+    dty_unit : float, length of one dty unit in the unit of the detector
+              distance. Default 1: dty in the same unit as the distance
+              (micron). Use 1000 for dty in mm, or guess_dty_unit_from_ds(ds).
+    block_size : int, quadruplets fitted at once (memory ~0.5 kB each)
+
+    Returns
+    -------
+    t     : (M, 3) source positions (sx, sy, sz) for each quadruplet, in the
+            unit of dty
+    resid : (M,) rms perpendicular distance of the 4 rays to the fitted
+            source (same unit): a quality measure
+    """
+    quads = np.asarray(quads, dtype=np.intp).reshape(-1, 4)
+    pars = cf.parameters
+    if pars is None:
+        raise ValueError('No parameters in cf')
+    if pars.get('wedge') or pars.get('chi'):
+        logger.warning('locate_quadruplets: wedge and chi are not taken '
+                       'into account')
+    if "sc" in cf.titles and "fc" in cf.titles:
+        sc, fc = cf.sc, cf.fc
+    elif "xc" in cf.titles and "yc" in cf.titles:
+        sc, fc = cf.xc, cf.yc
+    else:
+        raise Exception("columnfile file misses xc/yc or sc/fc")
+    has_dty = 'dty' in cf.titles
+    if use_dty is None:
+        use_dty = has_dty and np.ptp(cf.dty) > 0
+    if use_dty and not has_dty:
+        raise ValueError('use_dty needs a dty column in cf')
+    y0 = _resolve_y0(ds, y0)
+    scale = 1. / dty_unit       # detector positions in dty units
+
+    comp = transform.Ctransform(pars.parameters)
+    M = len(quads)
+    t = np.full((M, 3), np.nan)
+    resid = np.full(M, np.nan)
+    # blocks bound the memory: ~0.5 kB per quadruplet in the block
+    for start in range(0, M, block_size):
+        sl = slice(start, min(start + block_size, M))
+        t[sl], resid[sl] = _fit_quadruplets(
+            cf, quads[sl], sc, fc, comp, pars.get('omegasign'), y0,
+            has_dty, use_dty, scale)
+
+    _write_sxy(cf, quads.T, (t[:, 0], t[:, 1], t[:, 2], resid),
+               ('sx', 'sy', 'sz', 'quad_residual'))
+    return t, resid
+
+
+def _fit_quadruplets(cf, quads, sc, fc, comp, omegasign, y0, has_dty,
+                     use_dty, scale):
+    """ least-squares source positions of a block of quadruplets, see locate_quadruplets """
+    M = len(quads)
+    flat = quads.ravel()                                  # (4M,)
+    x = comp.sf2xyz(sc[flat], fc[flat]) * scale           # (4M, 3)
+    x = x.reshape(M, 4, 3)
+    # ray directions from the omega-pairs (0,1) and (2,3):
+    #   d_a = (x_a - D x_b) / 2, d_b = d_a D', D = diag(-1,-1,1), D' = diag(1,1,-1)
+    D = np.array([-1., -1., 1.])
+    d = np.empty_like(x)
+    for a, b in ((0, 1), (2, 3)):
+        d[:, a] = 0.5 * (x[:, a] - x[:, b] * D)
+        d[:, b] = d[:, a] * -D
+    d /= np.sqrt((d * d).sum(axis=-1))[..., None]
+
+    w = np.radians(cf.omega[flat] * omegasign).reshape(M, 4)
+    cw, sw = np.cos(w), np.sin(w)
+    Rm = np.zeros((M, 4, 3, 3))
+    Rm[..., 0, 0] = cw; Rm[..., 0, 1] = -sw
+    Rm[..., 1, 0] = sw; Rm[..., 1, 1] = cw
+    Rm[..., 2, 2] = 1.
+    off = np.zeros((M, 4, 3))
+    if has_dty:
+        off[..., 1] = (cf.dty[flat].reshape(M, 4) - y0)
+
+    # P_i = I - d d^T ; normal equations A t = b
+    P = np.eye(3)[None, None] - d[..., :, None] * d[..., None, :]   # (M,4,3,3)
+    PR = np.einsum('mkij,mkjl->mkil', P, Rm)
+    A = np.einsum('mkji,mkjl->mil', Rm, PR)                     # sum R^T P R
+    rhs = np.einsum('mkji,mkj->mi', PR, x - off)                # sum R^T P (x-o)
+    if use_dty:
+        # beam equation: (R t)_y = -(dty - y0), one row (sin w, cos w, 0)
+        ry = Rm[..., 1, :]                                      # (M,4,3)
+        A = A + np.einsum('mki,mkj->mij', ry, ry)
+        rhs = rhs - np.einsum('mki,mk->mi', ry, off[..., 1])
+    # singular systems (degenerate quadruplets) give NaN, not an exception
+    det = np.linalg.det(A)
+    ok = np.abs(det) > 1e-12 * np.abs(A).max(axis=(1, 2)) ** 3
+    t = np.full((M, 3), np.nan)
+    if ok.any():
+        t[ok] = np.linalg.solve(A[ok], rhs[ok][..., None])[..., 0]
+
+    # rms perpendicular distance of the rays to the fitted source
+    o = np.einsum('mkij,mj->mki', Rm, t) + off
+    perp = np.einsum('mkij,mkj->mki', P, o - x)
+    resid = np.sqrt((perp * perp).sum(axis=-1).mean(axis=1))
+
+    return t, resid
 
 
 def update_geometry_fpairs(cf, ds=None, add_xyz_lab=False, relocate_pairs=True):
@@ -2134,9 +2342,9 @@ def update_geometry_fpairs(cf, ds=None, add_xyz_lab=False, relocate_pairs=True):
     Parameters
     ----------
    -  cf : ImageD11 ColumnFile 
-   -  ds : ImageD11.sinogram dataset (optional).
+   -  ds : ImageD11.sinogram dataset (optional), for the dty unit (see guess_dty_unit_from_ds)
    -  add_xyz_lab : bool, optional. Add corrected lab-frame coordinates to cf
-   - relocate_pairs : bool, optional. Add 'sx', 'sy' from locate_omega_pairs
+   - relocate_pairs : bool, optional. Add 'sx', 'sy' from locate_pairs_parallax
     """
     if cf.parameters is None:
         raise ValueError(
@@ -2160,7 +2368,8 @@ def update_geometry_fpairs(cf, ds=None, add_xyz_lab=False, relocate_pairs=True):
     if relocate_pairs:
         tth_raw = comp.xyz2geometry( xyz_non_corr, cf.omega, tx=0, ty=0, tz=0)[:,0]
         cf.addcolumn(tth_raw, 'tth')
-        _ = locate_omega_pairs(cf, (i1,i2), ds)
+        _ = locate_pairs_parallax(cf, (i1,i2), ds,
+                                  dty_unit=guess_dty_unit_from_ds(ds))
         
     # FRIEDEL PAIR CORRECTION
     # Back-rotate half of the peaks to give a more intuitive geometry where paired peaks are aligned with the diffraction source origin

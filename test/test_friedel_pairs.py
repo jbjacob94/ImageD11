@@ -238,9 +238,9 @@ def test_greedy_match():
         assert set(zip(rows, cols)) == ref
 
 
-LOCATE = {'omega': fp.locate_omega_pairs,
-          'eta': fp.locate_eta_pairs,
-          'horizontal': fp.locate_eta_pairs}
+LOCATE = {'omega': fp.locate_pairs_parallax,
+          'eta': fp.locate_pairs_dty_omega,
+          'horizontal': fp.locate_pairs_dty_omega}
 
 
 @pytest.mark.parametrize('pair_type', sorted(LOCATE))
@@ -304,3 +304,24 @@ def test_optimal_match():
     assert sorted(zip(rows.tolist(), cols.tolist())) == [(0, 0), (2, 2)]
     rows, cols = fp._optimal_match(r, c, d)
     assert sorted(zip(rows.tolist(), cols.tolist())) == [(0, 1), (1, 0), (2, 2)]
+@pytest.mark.parametrize('use_dty', [True, False])
+def test_locate_quadruplets(sim, folder, use_dty):
+    # use_dty=False: rays only, as for box beam
+    cf = sim.copy()
+    ds = make_dataset(folder)
+    ds.y0 = 0.0
+    fpi = _indexer(cf, ds)
+    for pt in ('omega', 'eta', 'horizontal'):
+        _quiet(fpi.match_friedel_pairs, pair_type=pt, doplot=False)
+    q = fpi.match_quadruplets()
+    t, resid = fp.locate_quadruplets(cf, q, ds=ds, use_dty=use_dty)
+    assert len(q) > 0 and np.isfinite(t).all() and np.isfinite(resid).all()
+    assert np.allclose(cf.sx[q], t[:, :1]) and np.allclose(cf.sz[q], t[:, 2:])
+    g = cf.grain[q[:, 0]]
+    for k in np.unique(g):
+        m = g == k
+        dx = np.median(t[m, 0] - cf.sx_true[q[m, 0]])
+        dy = np.median(t[m, 1] - cf.sy_true[q[m, 0]])
+        print('quadruplets', use_dty, 'grain', k, 'median offset', dx, dy)
+        assert abs(dx) < YSTEP / 2 and abs(dy) < YSTEP / 2
+        assert abs(np.median(t[m, 2])) < YSTEP / 2    # grains at z = 0
