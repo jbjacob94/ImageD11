@@ -513,6 +513,14 @@ class PeakSubsets:
         if len(missing) > 0:
             return None, None
 
+        # central scan (dty = y0) is its own mirror: split it at omega = 180,
+        # otherwise each pair is found twice (p->q and q->p) and both are
+        # dropped as broken pairs when merging
+        if subset_type == 'scans' and pair.yi_hi == pair.yi_lo:
+            idx = np.arange(*slc_1.indices(cf.nrows))
+            lo = cf.omega[idx] % 360 < 180
+            slc_1, slc_2 = idx[lo], idx[~lo]
+
         # retour output
         if return_as == 'idx':
             idx1 = np.asarray(slc_1) if not isinstance(slc_1, slice) else np.arange(*slc_1.indices(cf.nrows))
