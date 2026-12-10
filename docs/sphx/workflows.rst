@@ -87,6 +87,7 @@ Other notebooks
 ===============
 
 - :doc:`match_friedel_pairs <nbgui/match_friedel_pairs>` -- Friedel pair matching demo
+- :doc:`match_friedel_pairs_simulation_run <nbgui/match_friedel_pairs_simulation_run>` -- Friedel pair matching demo, run on simulated data
 - :doc:`plot3d <nbgui/plot3d>` -- 3D plotting
 - :doc:`test_gui_fit <nbgui/test_gui_fit>` -- GUI fit test
 
