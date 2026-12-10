@@ -325,3 +325,27 @@ def test_locate_quadruplets(sim, folder, use_dty):
         print('quadruplets', use_dty, 'grain', k, 'median offset', dx, dy)
         assert abs(dx) < YSTEP / 2 and abs(dy) < YSTEP / 2
         assert abs(np.median(t[m, 2])) < YSTEP / 2    # grains at z = 0
+
+
+@pytest.mark.parametrize('pair_type', sorted(EXPECTED))
+def test_update_geometry_fpairs(sim, folder, pair_type):
+    # corrected d* must be closer to the truth |hkl|/a than the raw one
+    cf = sim.copy()
+    ds = make_dataset(folder)
+    ds.y0 = 0.0
+    fpi = _indexer(cf, ds)
+    _quiet(fpi.match_friedel_pairs, pair_type=pair_type, doplot=False,
+           drop_unpaired=False)
+    paired = cf.getcolumn(pair_type + '_pair_id') >= 0
+    ds_true = np.sqrt(cf.h ** 2 + cf.k ** 2 + cf.l ** 2) / 4.05
+    raw = np.abs(cf.ds - ds_true) / ds_true
+    assert cf.updateGeometry_fpairs(ds=ds, dty_unit=1.) == pair_type
+    new = np.abs(cf.ds - ds_true) / ds_true
+    print(pair_type, 'median |dd/d|', np.median(raw[paired]),
+          '->', np.median(new[paired]))
+    assert np.median(new[paired]) < 0.3 * np.median(raw[paired])
+    # unpaired peaks keep the raw geometry, sx/sy only on the pairs
+    assert np.allclose(new[~paired], raw[~paired])
+    assert np.isfinite(cf.sx[paired]).all() and np.isnan(cf.sx[~paired]).all()
+    with pytest.raises(ValueError):
+        fp.update_geometry_fpairs(cf, ds, pair_type='quadruplet')

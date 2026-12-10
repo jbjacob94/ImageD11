@@ -2326,74 +2326,132 @@ def _fit_quadruplets(cf, quads, sc, fc, comp, omegasign, y0, has_dty,
     return t, resid
 
 
-def update_geometry_fpairs(cf, ds=None, add_xyz_lab=False, relocate_pairs=True):
+GEOMETRY_PAIR_TYPES = ('omega', 'eta', 'horizontal')    # priority order
+
+
+def _choose_geometry_pair_type(cf, pair_type=None):
+    """ pair type used by update_geometry_fpairs: forced, or the first one
+    of GEOMETRY_PAIR_TYPES with at least one pair in cf """
+    found = [pt for pt in GEOMETRY_PAIR_TYPES
+             if pt + '_pair_id' in cf.titles
+             and (cf.getcolumn(pt + '_pair_id') >= 0).any()]
+    if pair_type is None:
+        if not found:
+            raise ValueError('No Friedel pairs in cf (columns %s). Compute '
+                             'them first' % ', '.join(
+                                 pt + '_pair_id' for pt in GEOMETRY_PAIR_TYPES))
+        return found[0]
+    if pair_type not in GEOMETRY_PAIR_TYPES:
+        raise ValueError('pair_type must be one of %s, got %r'
+                         % (GEOMETRY_PAIR_TYPES, pair_type))
+    if pair_type not in found:
+        raise ValueError('No %s pairs in cf. Compute them first' % pair_type)
+    return pair_type
+
+
+def update_geometry_fpairs(cf, ds=None, pair_type=None, add_xyz_lab=False,
+                           y0=None, dty_unit=None, min_det=1e-3):
     """
-    Update diffraction geometry for (scanning)-3DXRD data using Friedel-pairs (omega-pair) symmetry correction:
-    similar to cf.updateGeometry() but uses Friedel-pairs to correct for the offset from rotation-center.
+    Update the diffraction geometry of (scanning-)3DXRD data with Friedel
+    pairs: same as cf.updateGeometry(), but each paired peak is computed from
+    its own source position instead of the rotation centre.
     Details in Jacob et al. 2024, https://doi.org/10.1107/S1600576724009634
 
-    Update the following columns in the ColumnFile:
-    'tth', 'eta', 'ds', 'gx', 'gy', 'gz'
-    If ``add_xyz_lab`` True:
-    'xl', 'yl', 'zl' also updated
-    If ``relocate_pairs`` True: 
-    add 'sx' and 'sy' coordinates computed from omega pairs
+    One pair type sets the whole geometry and the source positions, so that
+    'sx', 'sy' and the corrected columns always come from the same pairs.
+    By default it is the first pair type found in cf, in the order
+    omega, eta, horizontal; pair_type forces one.
+
+    - omega pairs: the source is located with locate_pairs_parallax, and the
+      direction of each peak comes from the pair symmetry,
+          xyz_1' = (xyz_1 - D.xyz_2) / 2,   xyz_2' = -D.xyz_1',
+          D = diag(-1, -1, 1).
+      This gives the exact ray direction for any detector tilt and any
+      source position (box beam too), as long as wedge = chi = 0. The
+      corrected xl, yl, zl are on the ray, not on the detector plane.
+    - eta and horizontal pairs (scanning-3DXRD only): the source is located
+      with locate_pairs_dty_omega, at lab position
+      (sx cos(w) - sy sin(w), 0, 0) (the beam centre, z = 0), and is
+      subtracted from xyz before the geometry is computed. For box beam a
+      single pair does not locate the source: use omega pairs.
+
+    Columns updated: 'tth', 'eta', 'ds', 'gx', 'gy', 'gz', 'sx', 'sy' (and
+    'xl', 'yl', 'zl' if add_xyz_lab). Peaks that are not in a pair of the
+    chosen type (pair id -1), or whose source could not be located, keep the
+    values of cf.updateGeometry() and NaN in 'sx', 'sy'. An 'sz' column
+    (from locate_quadruplets) is reset to NaN, since it no longer matches
+    'sx', 'sy'.
 
     Parameters
     ----------
-   -  cf : ImageD11 ColumnFile 
-   -  ds : ImageD11.sinogram dataset (optional), for the dty unit (see guess_dty_unit_from_ds)
-   -  add_xyz_lab : bool, optional. Add corrected lab-frame coordinates to cf
-   - relocate_pairs : bool, optional. Add 'sx', 'sy' from locate_pairs_parallax
+    cf          : ImageD11 columnfile with parameters, sc/fc (or xc/yc),
+                  omega, dty, and at least one *_pair_id column
+    ds          : ImageD11.sinograms.dataset (optional), for y0 and the dty
+                  unit
+    pair_type   : None (first type found, in the order omega, eta,
+                  horizontal) or one of 'omega', 'eta', 'horizontal'
+    add_xyz_lab : bool, also write the corrected 'xl', 'yl', 'zl'
+    y0          : float, dty of the rotation axis (eta and horizontal pairs).
+                  Priority: this argument, then ds.y0, then 0.
+    dty_unit    : float, length of one dty unit in the unit of the detector
+                  distance. Default: guess_dty_unit_from_ds(ds).
+    min_det     : float, see locate_pairs_dty_omega
+
+    Returns
+    -------
+    pair_type : str, the pair type used
     """
     if cf.parameters is None:
-        raise ValueError(
-            'No parameters in cf'
-        )
+        raise ValueError('No parameters in cf')
     pars = cf.parameters
-    assert "omega_pair_id" in cf.titles, 'no omega pairs in cf. Compute them first'
+    pair_type = _choose_geometry_pair_type(cf, pair_type)
     if "sc" in cf.titles and "fc" in cf.titles:
-            sc, fc = cf.sc, cf.fc
+        sc, fc = cf.sc, cf.fc
     elif "xc" in cf.titles and "yc" in cf.titles:
-            sc, fc = cf.xc, cf.yc
+        sc, fc = cf.xc, cf.yc
     else:
         raise Exception("columnfile file misses xc/yc or sc/fc")
-    
-    # xyz coordinates in non-corrected geometry.
+    if pair_type != 'omega' and not ('dty' in cf.titles and np.ptp(cf.dty) > 0):
+        raise ValueError('%s pairs locate the source from dty: scanning-3DXRD '
+                         'only. Use omega pairs for box beam' % pair_type)
+    if pars.get('wedge') or pars.get('chi'):
+        logger.warning('update_geometry_fpairs: wedge and chi are not taken '
+                       'into account in the pair correction')
+    if dty_unit is None:
+        dty_unit = guess_dty_unit_from_ds(ds)
+    logger.info('update_geometry_fpairs: geometry from %s pairs', pair_type)
+
+    # uncorrected geometry, as cf.updateGeometry(): kept for unpaired peaks
     comp = transform.Ctransform(pars.parameters)
-    xyz_non_corr = comp.sf2xyz(sc, fc)
-    i1, i2 = get_pairs(cf, pair_type = 'omega')
-    
-    # SOURCE RELOCATION: use raw (non-corrected) tth
-    if relocate_pairs:
-        tth_raw = comp.xyz2geometry( xyz_non_corr, cf.omega, tx=0, ty=0, tz=0)[:,0]
-        cf.addcolumn(tth_raw, 'tth')
-        _ = locate_pairs_parallax(cf, (i1,i2), ds,
-                                  dty_unit=guess_dty_unit_from_ds(ds))
-        
-    # FRIEDEL PAIR CORRECTION
-    # Back-rotate half of the peaks to give a more intuitive geometry where paired peaks are aligned with the diffraction source origin
-    R = np.diag([-1,-1,1])     
-    xyz_corr = 1/2 * (xyz_non_corr[i1] - xyz_non_corr[i2].dot(R))
-   
-    # merge arrays to go back to original colf size
-    xyz_corr_full = np.full( (cf.nrows, 3), np.nan, dtype=xyz_non_corr.dtype)
-    xyz_corr_full[i1] = xyz_corr
-    xyz_corr_full[i2] = xyz_corr.dot(-R)
-    del xyz_corr
+    xyz = comp.sf2xyz(sc, fc)
+    out = comp.xyz2geometry(xyz, cf.omega, pars.get('t_x'), pars.get('t_y'),
+                            pars.get('t_z'))
+    i1, i2 = get_pairs(cf, pair_type)
 
-    # compute geometry with corrected peaks
-    out = comp.xyz2geometry( xyz_corr_full, cf.omega, tx=0, ty=0, tz=0 )
-    for i,name in enumerate(("tth", "eta", "ds", "gx", "gy", "gz")):
-        cf.addcolumn( out[:,i], name )
+    if pair_type == 'omega':
+        # parallax needs the tth of a source on the rotation axis
+        cf.addcolumn(comp.xyz2geometry(xyz, cf.omega)[:, 0], 'tth')
+        locate_pairs_parallax(cf, (i1, i2), ds, dty_unit=dty_unit)
+        R = np.diag([-1., -1., 1.])
+        xyz_1 = 0.5 * (xyz[i1] - xyz[i2].dot(R))
+        xyz[i2] = xyz_1.dot(-R)
+        xyz[i1] = xyz_1
+        del xyz_1
+        idx = np.concatenate((i1, i2))
+    else:
+        sx, sy = locate_pairs_dty_omega(cf, (i1, i2), ds, y0, min_det=min_det)
+        idx = np.concatenate((i1, i2))
+        idx = idx[np.isfinite(sx[idx])]
+        w = np.radians(cf.omega[idx] * pars.get('omegasign'))
+        # source at the beam centre: lab (lx, 0, 0), lx = (R(w).s)_x
+        xyz[idx, 0] -= (sx[idx] * np.cos(w) - sy[idx] * np.sin(w)) * dty_unit
+    out[idx] = comp.xyz2geometry(xyz[idx], cf.omega[idx])
+    if 'sz' in cf.titles:
+        cf.sz[:] = np.nan
+
+    for i, name in enumerate(("tth", "eta", "ds", "gx", "gy", "gz")):
+        cf.addcolumn(out[:, i], name)
     if add_xyz_lab:
-        for i,name in enumerate(['xl','yl','zl']):
-            cf.addcolumn( xyz_corr_full[:,i], name )
-        
-
-        
-        
-
-
-
-
+        for i, name in enumerate(('xl', 'yl', 'zl')):
+            cf.addcolumn(xyz[:, i], name)
+    return pair_type
