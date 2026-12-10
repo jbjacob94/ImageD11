@@ -721,6 +721,13 @@ class FriedelPairIndexer:
                   None (default): distance only. See match_pairs.
     assignment  : 'greedy' (default) | 'optimal' -- how candidates are
                   matched one-to-one, see match_pairs.
+    autoscale   : bool -- if True, a pilot search with the tolerances
+                  estimates the dispersion of the g direction and norm of
+                  true pairs, and the search space is scaled by 3 sigma on
+                  each axis (see estimate_search_scales). This only changes
+                  how candidates are ranked; the tolerances still decide
+                  which candidates are accepted. Default False: the search
+                  space is scaled by the tolerances.
     tol_ang_g   : float -- angle between g1 and the expected mate direction (degrees)
     tol_dg_rel  : float -- relative difference of g-vector norms, |ln|g1| - ln|g2||.
                   For an omega pair from a source at distance dx from the rotation
@@ -735,7 +742,8 @@ class FriedelPairIndexer:
                  tol_gv=None, tol_eta=0.5, tol_logI=np.inf,
                  weights=None, n_steps=None, tol_ang_g=1.0, tol_dg_rel=0.01,
                  tol_omega=np.inf, k_neighbours=8, intensity_weight=None,
-                 assignment='greedy'):
+                 assignment='greedy',
+                 autoscale=False):
 
         self.cf      = cf
         self.ds      = ds
@@ -747,6 +755,8 @@ class FriedelPairIndexer:
         self.k_neighbours = k_neighbours
         self.intensity_weight = intensity_weight
         self.assignment = assignment
+        self.autoscale = autoscale
+        self.scales    = None     # filled by estimate_search_scales() if autoscale
         self.PeakSubsets = None   # filled by set_peak_subsets()
         self.outputs     = []     # filled by run_pairing() / match_*_pairs()
         self.logger = logging.getLogger(__name__ + '.FriedelPairIndexer')
@@ -854,6 +864,13 @@ class FriedelPairIndexer:
         
         # -- 2. pair matching ----------------------------------------
         verbose = self.logger.getEffectiveLevel() < 30
+        self.scales = None
+        if self.autoscale:
+            # pilot on at most 20000 reference peaks
+            rng = np.random.RandomState(0)
+            pilot = idx1 if len(idx1) <= 20000 else np.sort(
+                rng.choice(idx1, 20000, replace=False))
+            self.estimate_search_scales([(pilot, idx2)], pair_type, n_threads)
         self.run_pairing(idx1, idx2,
                          pair_type = pair_type,
                          t_max = timeout,
@@ -922,6 +939,18 @@ class FriedelPairIndexer:
         n_valid = valid_pairs.sum()
 
         self.logger.info('  %d pairs of subsets, %d valid', len(pairs_list), n_valid)
+
+        self.scales = None
+        if self.autoscale:
+            # pilot on up to 10 valid chunks spread over the list; a frame can
+            # hold a single peak: use the corresponding scans for frames
+            pilot_type = 'scans' if chunk_type == 'frames' else chunk_type
+            pvalid = np.nonzero(getattr(self.PeakSubsets,
+                                        'valid_' + pilot_type + '_subsets'))[0]
+            pick = pvalid[np.unique(np.linspace(0, len(pvalid) - 1, 10).astype(int))]
+            self.estimate_search_scales(
+                [self.PeakSubsets.select_pair(p, pilot_type, return_as='idx')
+                 for p in pick], pair_type, n_threads=1)
 
         #- - 2. Friedel pair matching (parallelize across chunks) ----------------
         self.logger.info('--- FRIEDEL PAIR MATCHING ---')
@@ -1149,6 +1178,37 @@ class FriedelPairIndexer:
 
 
         
+    def estimate_search_scales(self, subsets, pair_type='omega', n_threads=-1,
+                               min_pairs=100):
+        """
+        Pilot search with the tolerances (scales = tolerances) on a list of
+        (idx1, idx2) subsets, then dispersion of the g-vector residuals of the
+        pairs found (see _gvec_residuals). Sets and returns self.scales =
+        {'ang_g': 3 sigma_ang_g, 'dg_rel': 3 sigma_dg_rel}, or None (scales =
+        tolerances) if fewer than min_pairs pairs are found.
+        The pilot pairs are those accepted by the tolerances: sigma is
+        truncated at the tolerances.
+        """
+        kw = self._pairing_kwargs(n_threads=n_threads, verbose=False, t_max=None)
+        kw['scales'] = None
+        i1, i2 = [], []
+        for idx1, idx2 in subsets:
+            out = match_pairs(self.cf, idx1, idx2, pair_type=pair_type, **kw)
+            i1.append(out['idx'][0::2])
+            i2.append(out['idx'][1::2])
+        i1, i2 = np.concatenate(i1), np.concatenate(i2)
+        if len(i1) < min_pairs:
+            self.logger.warning('autoscale: only %d pilot pairs, scales = '
+                                'tolerances', len(i1))
+            self.scales = None
+            return None
+        sig_ang, sig_dg = _gvec_residuals(self.cf, i1, i2, pair_type)
+        self.scales = {'ang_g': 3. * float(sig_ang), 'dg_rel': 3. * float(sig_dg)}
+        self.logger.info('autoscale: %d pilot pairs, sigma_ang_g = %.4f deg, '
+                         'sigma_dg_rel = %.2e -> scales %s', len(i1), sig_ang,
+                         sig_dg, self.scales)
+        return self.scales
+
     def _pairing_kwargs(self, n_threads=1, verbose=False, t_max=120):
         """ keyword arguments of match_pairs from the indexer settings """
         return dict(tol_eta      = self.tol_eta,
@@ -1159,6 +1219,7 @@ class FriedelPairIndexer:
                     k_neighbours = self.k_neighbours,
                     intensity_weight  = self.intensity_weight,
                     assignment   = self.assignment,
+                    scales       = self.scales,
                     n_threads    = n_threads,
                     t_max        = t_max,
                     verbose      = verbose)
@@ -1317,16 +1378,19 @@ class FriedelPairIndexer:
 def _wrap_eta(eta):
     return (eta + 180.0) % 360.0 - 180.0    # maps to (-180, 180]
 
-def _search_space(cf, idx, tol_ang_g, tol_dg_rel, tol_eta, flip=None):
+def _search_space(cf, idx, scale_ang_g, scale_dg_rel, tol_eta, flip=None):
     """
     Builds the search space for friedel pairs: g-vector direction, g-vector
-    norm and sign of eta, each scaled by its tolerance.
+    norm and sign of eta, each divided by a scale. The scales are the
+    tolerances (default), or 3 sigma of pilot pairs with autoscale (see
+    FriedelPairIndexer.estimate_search_scales). The distances below are
+    given for scales = tolerances.
 
     Columns (N, 5):
-      0-2 : unit vector g/|g|, divided by the chord 2*sin(tol_ang_g/2).
+      0-2 : unit vector g/|g|, divided by the chord 2*sin(scale_ang_g/2).
             The chord between unit vectors at angle a is 2*sin(a/2), so a
             mate within tol_ang_g is within 1 on these three axes.
-      3   : ln|g| / tol_dg_rel (relative difference of norms)
+      3   : ln|g| / scale_dg_rel (relative difference of norms)
       4   : clip(sin(eta) / tol_eta[rad], -1, 1). Discriminates the sign of
             eta: the omega-mate and the eta-mate of a peak have the same g and
             differ only by this sign. A mate within tol_eta of the expected eta
@@ -1337,10 +1401,10 @@ def _search_space(cf, idx, tol_ang_g, tol_dg_rel, tol_eta, flip=None):
 
     Parameters
     ----------
-    idx       : index array into cf
-    tol_ang_g : float -- angle between g-vectors (degrees)
-    tol_dg_rel : float -- relative difference of g-vector norms
-    tol_eta   : float -- eta tolerance (degrees)
+    idx          : index array into cf
+    scale_ang_g  : float -- angle between g-vectors (degrees)
+    scale_dg_rel : float -- relative difference of g-vector norms
+    tol_eta      : float -- eta tolerance (degrees)
     flip      : None | 'omega' | 'eta' | 'horizontal'.
                 Flip partner space for omega, eta or horizontal pairs search
     Returns
@@ -1360,12 +1424,12 @@ def _search_space(cf, idx, tol_ang_g, tol_dg_rel, tol_eta, flip=None):
         eta = _wrap_eta(-eta)
 
     gnorm = np.sqrt((g * g).sum(axis=1))
-    chord = 2. * np.sin(np.radians(tol_ang_g) / 2.)
+    chord = 2. * np.sin(np.radians(scale_ang_g) / 2.)
     sign_eta = np.clip(np.sin(np.radians(eta)) / np.radians(tol_eta), -1., 1.)
 
     space = np.column_stack([
         g / np.maximum(gnorm, 1e-12)[:, None] / chord,
-        np.log(np.maximum(gnorm, 1e-12)) / tol_dg_rel,
+        np.log(np.maximum(gnorm, 1e-12)) / scale_dg_rel,
         sign_eta])
     return space
 
@@ -1437,14 +1501,40 @@ def _filter_pairs_physical(cf, idx1, idx2, pair_type, tol_eta=1.0,
         mask &= d_omega < tol_omega
     return mask
 
-def _space_box_mask(space1, space2):
+def _space_box_mask(space1, space2, box_ang=1., box_dg=1.):
     """
     Exact g-vector tolerances, from the search space (see _search_space):
-    |u1 - u2| <= 1 on the unit-vector axes  <=>  angle <= tol_ang_g
-    |ln|g1| - ln|g2|| <= 1 on axis 3         <=>  norm mismatch <= tol_dg_rel
+    |u1 - u2| <= box_ang on the unit-vector axes  <=>  angle <= tol_ang_g
+    |ln|g1| - ln|g2|| <= box_dg on axis 3          <=>  norm mismatch <= tol_dg_rel
+    box_ang, box_dg: the tolerances in search-space units (1 when the
+    scales are the tolerances, see _box_size).
     """
     dv = space1 - space2
-    return ((dv[:, :3]**2).sum(axis=1) <= 1.) & (np.abs(dv[:, 3]) <= 1.)
+    return (((dv[:, :3]**2).sum(axis=1) <= box_ang**2) &
+            (np.abs(dv[:, 3]) <= box_dg))
+
+def _box_size(tol_ang_g, tol_dg_rel, scales):
+    """
+    Search-space scales and the tolerance box in search-space units.
+    scales: None (scales = tolerances) or dict {'ang_g': deg, 'dg_rel': rel}.
+    Returns scale_ang_g, scale_dg_rel, box_ang, box_dg
+    """
+    if scales is None:
+        return tol_ang_g, tol_dg_rel, 1., 1.
+    s_ang, s_dg = scales['ang_g'], scales['dg_rel']
+    box_ang = np.sin(np.radians(tol_ang_g) / 2.) / np.sin(np.radians(s_ang) / 2.)
+    return s_ang, s_dg, box_ang, tol_dg_rel / s_dg
+
+def _gvec_residuals(cf, idx1, idx2, pair_type='omega'):
+    """
+    Per-axis dispersion of g-vector residuals of matched pairs:
+    sigma_ang_g  = rms(angle) / sqrt(2) (degrees): the angle between g1 and
+                   the mate direction has two tangential components
+    sigma_dg_rel = rms(ln|g1| - ln|g2|)
+    rms includes a systematic offset, if any.
+    """
+    angle, d_rel = _gvec_angle_and_dnorm(cf, idx1, idx2, pair_type)
+    return (np.sqrt(np.mean(angle**2) / 2.), np.sqrt(np.mean(d_rel**2)))
 
 def _wrong_omegas(cf, idx1, idx2, tol=1e-4):
     """ remove dubious pairs for eta pairing"""
@@ -1551,6 +1641,7 @@ def match_pairs(cf, idx1, idx2,
                 k_neighbours=8,
                 intensity_weight=None,
                 assignment='greedy',
+                scales=None,
                 n_threads=1,
                 block_size=500000,
                 t_max=120,
@@ -1610,6 +1701,11 @@ def match_pairs(cf, idx1, idx2,
                   (scipy.optimize.linear_sum_assignment, _optimal_match).
                   Finds a few more pairs; with intensity_weight it also
                   resolves clusters better. About 40 % slower.
+    scales      : None | dict {'ang_g': deg, 'dg_rel': rel} -- search-space
+                  scales for the g direction and norm (see _search_space).
+                  None (default): the tolerances. They only change how
+                  candidates are ranked (and the unit of intensity_weight);
+                  the tolerances still decide which candidates are accepted.
     n_threads   : int -- threads for the KD-tree queries (-1: all; needs
                   scipy >= 1.6, otherwise one thread)
     block_size  : int -- rows per KD-tree query block (memory)
@@ -1633,7 +1729,9 @@ def match_pairs(cf, idx1, idx2,
 
     idx1 = np.asarray(idx1, dtype=int)
     idx2 = np.asarray(idx2, dtype=int)
-    dist_max = np.sqrt(3.)   # corner of the unit tolerance box, see _search_space
+    s_ang, s_dg, box_ang, box_dg = _box_size(tol_ang_g, tol_dg_rel, scales)
+    # corner of the tolerance box (sqrt(3) when scales = tolerances)
+    dist_max = np.sqrt(box_ang**2 + box_dg**2 + 1.)
     n_total  = min(len(idx1), len(idx2))
     _print('\n{}\n  FRIEDEL PAIR SEARCH  [{}]\n{}'.format('-' * 50, pair_type, '-' * 50))
     _print('  Subsets    : {} + {} peaks'.format(len(idx1), len(idx2)))
@@ -1649,11 +1747,11 @@ def match_pairs(cf, idx1, idx2,
         return empty
 
     t_start = _perf_counter()
-    space1 = _search_space(cf, idx1, tol_ang_g, tol_dg_rel, tol_eta)
-    space2 = _search_space(cf, idx2, tol_ang_g, tol_dg_rel, tol_eta, flip=pair_type)
+    space1 = _search_space(cf, idx1, s_ang, s_dg, tol_eta)
+    space2 = _search_space(cf, idx2, s_ang, s_dg, tol_eta, flip=pair_type)
 
     def _passes(r, c):
-        ok = _space_box_mask(space1[r], space2[c])
+        ok = _space_box_mask(space1[r], space2[c], box_ang, box_dg)
         ok[ok] = _filter_pairs_physical(cf, idx1[r[ok]], idx2[c[ok]], pair_type,
                                         tol_eta, tol_logI, tol_omega)
         ok[ok] = ~_wrong_omegas(cf, idx1[r[ok]], idx2[c[ok]])
