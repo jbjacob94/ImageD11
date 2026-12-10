@@ -554,93 +554,123 @@ class PeakSubsets:
         # return sorted indices
         return np.sort(b1), np.sort(b2)
 
-    def check_symmetry(self):
+    def check_symmetry(self, subset_type=None):
         """
-        Plot N_peaks and total_intensity vs. position for mirror dty scans
-        (y0+dy, y0-dy) or mirror eta bins (eta, eta+180 deg) and check their correlation.
+        Plot N_peaks and total intensity of mirror subsets side by side, and
+        their hi/lo ratios, to check that the two members of each pair match.
 
-        If alignment is correct, values should match between mirror pairs.
-        Significant mismatch suggests an incorrect y0 (for dty), sample movement,
-        or a beam issue during scanning.
+        subset_type : 'scans'          : dty scans (y0+dy, y0-dy), x = |dty - y0|
+                      'eta_bins'       : eta bins (eta, eta+180), for eta-pairs
+                      'minus_eta_bins' : eta bins (eta, -eta), for horizontal pairs
+                      None (default)   : 'scans' after sort_by_sinogram(),
+                                         'eta_bins' after sort_by_eta()
+        For eta bins, both members of a pair are plotted at the eta of the
+        hi bin (eta > 0); the lo bin is at eta - 180 ('eta_bins') or -eta
+        ('minus_eta_bins').
+
+        If alignment is correct, values should match between mirror subsets
+        (npks ratio ~ 1, log10 intensity ratio ~ 0). A mismatch suggests a wrong
+        y0 (scans), a beam or detector centre issue (eta bins), or sample
+        movement during the scan.
+
+        Returns fig, axes.
         """
-        # -- auto-detect mode -------------------------------------------------
-        mode = None
-        for attr in ['scans_LUT', 'eta_bins_LUT']:
-            if getattr(self, attr, None) is not None:
-                mode = attr.replace('_LUT', '')
+        # -- subset type -------------------------------------------------------
+        if subset_type is None:
+            if self.scans_LUT is not None:
+                subset_type = 'scans'
+            elif self.eta_bins_LUT is not None:
+                subset_type = 'eta_bins'
             else:
-                continue
-        if mode is None:
-            raise RuntimeError(
+                raise RuntimeError(
                     'No LUT found. Run sort_by_sinogram() or sort_by_eta() first.')
-        
-        self.find_valid_subsets()
-        
-        # -- mode-specific setup -----------------------------------------------
-        if mode == 'scans':
-            valid    = self.valid_scans_subsets
-            id_hi    = np.array([p.yi_hi for p in self.scans_subsets])
-            id_lo    = np.array([p.yi_lo for p in self.scans_subsets])
-            lut      = self.scans_LUT
-            y0       = self.dataset.y0
-            x_hi     = np.abs(self.ybincens[id_hi] - y0)
-            x_lo     = np.abs(self.ybincens[id_lo] - y0)
-            xlabel   = '|dty - y0|'
-            lo_label = 'lo-side (dty - y0 < 0)'
-            hi_label = 'hi-side (dty - y0 > 0)'
-            title    = 'dty symmetry - ' + str(self.dataset.dsname)
-            #logger.info("lo:{}, hi:{}",x_lo, x_hi)
+        if subset_type not in ('scans', 'eta_bins', 'minus_eta_bins'):
+            raise ValueError(
+                "subset_type must be 'scans', 'eta_bins' or 'minus_eta_bins', "
+                "got {}".format(subset_type))
+        lut = getattr(self, subset_type + '_LUT', None)
+        if lut is None:
+            raise RuntimeError(
+                "Lookup table {}_LUT not found. Run {} first.".format(
+                    subset_type, 'sort_by_sinogram()' if subset_type == 'scans'
+                    else 'sort_by_eta()'))
 
+        self.find_valid_subsets()
+        pairs = getattr(self, subset_type + '_subsets')
+        valid = getattr(self, 'valid_' + subset_type + '_subsets').copy()
+
+        # -- mode-specific setup -----------------------------------------------
+        name = str(self.dataset.dsname)
+        if subset_type == 'scans':
+            id_hi  = np.array([p.yi_hi for p in pairs])
+            id_lo  = np.array([p.yi_lo for p in pairs])
+            valid &= id_hi != id_lo        # central scan paired with itself
+            x      = np.abs(self.ybincens[id_hi] - self.dataset.y0)
+            xlabel = '|dty - y0|'
+            lo_label, hi_label = 'lo side (dty < y0)', 'hi side (dty > y0)'
+            per    = 'per scan'
+            title  = 'dty symmetry - ' + name
         else:
-            valid    = self.valid_eta_bins_subsets
-            id_hi    = np.array([p.ei_hi for p in self.eta_bins_subsets])
-            id_lo    = np.array([p.ei_lo for p in self.eta_bins_subsets])
-            lut      = self.eta_bins_LUT
-            x_hi     = self.ebincens[id_hi]
-            x_lo     = self.ebincens[id_lo] + 180
-            xlabel   = 'eta (deg) [+180 for lo-side]'
-            lo_label = 'lo-side (eta < 0)'
-            hi_label = 'hi-side (eta > 0)'
-            title    = 'eta symmetry - ' + str(self.dataset.dsname)
+            id_hi  = np.array([p.ei_hi for p in pairs])
+            id_lo  = np.array([p.ei_lo for p in pairs])
+            x      = self.ebincens[id_hi]
+            lo_label, hi_label = 'lo bin (eta < 0)', 'hi bin (eta > 0)'
+            per    = 'per eta bin'
+            if subset_type == 'eta_bins':
+                xlabel = 'eta of hi bin (deg); lo bin at eta - 180'
+                title  = 'eta-pair symmetry (eta, eta+180) - ' + name
+            else:
+                xlabel = 'eta of hi bin (deg); lo bin at -eta'
+                title  = 'horizontal symmetry (eta, -eta) - ' + name
 
         # -- data extraction ---------------------------------------------------
-        npks_hi    = np.array([lut[i].npeaks if v else np.nan for i, v in zip(id_hi, valid)])
-        npks_lo    = np.array([lut[i].npeaks if v else np.nan for i, v in zip(id_lo, valid)])
-        sumI_hi    = np.array([lut[i].sumI   if v else np.nan for i, v in zip(id_hi, valid)])
-        sumI_lo    = np.array([lut[i].sumI   if v else np.nan for i, v in zip(id_lo, valid)])
+        def _get(ids, field):
+            return np.array([getattr(lut[i], field) if v else np.nan
+                             for i, v in zip(ids, valid)], dtype=float)
+        npks_hi, npks_lo = _get(id_hi, 'npeaks'), _get(id_lo, 'npeaks')
+        sumI_hi, sumI_lo = _get(id_hi, 'sumI'),   _get(id_lo, 'sumI')
 
-        log_sumI_hi = np.log10(sumI_hi)
-        log_sumI_lo = np.log10(sumI_lo)
-        ratio_npks  = npks_hi / npks_lo
-        ratio_sumI  = log_sumI_hi / log_sumI_lo
+        with np.errstate(divide='ignore', invalid='ignore'):
+            log_sumI_hi = np.log10(sumI_hi)
+            log_sumI_lo = np.log10(sumI_lo)
+            ratio_npks  = npks_hi / npks_lo
+            log_ratio_sumI = log_sumI_hi - log_sumI_lo   # log10(hi / lo)
 
-        corr_npks = np.corrcoef(npks_hi[valid],    npks_lo[valid])[0, 1]
-        corr_sumI = np.corrcoef(log_sumI_hi[valid], log_sumI_lo[valid])[0, 1]
+        ok = valid & np.isfinite(log_ratio_sumI)
+        if ok.sum() < 2:
+            logger.warning('[check_symmetry] fewer than 2 valid pairs in %s',
+                           subset_type)
+            corr_npks = corr_sumI = np.nan
+        else:
+            corr_npks = np.corrcoef(npks_hi[ok], npks_lo[ok])[0, 1]
+            corr_sumI = np.corrcoef(log_sumI_hi[ok], log_sumI_lo[ok])[0, 1]
 
         # -- plot --------------------------------------------------------------
         import matplotlib.pyplot as plt   # not at import: needs a backend
         fig, axes = plt.subplots(2, 2, figsize=(12, 8), sharex=True)
         axes = axes.flatten()
+        o = np.argsort(x)
+        x = x[o]
 
-        axes[0].plot(x_hi[1:], npks_hi[1:],    '.-', label=hi_label)
-        axes[0].plot(x_lo[1:], npks_lo[1:],    '.-', label=lo_label)
-        axes[0].set_ylabel('npks per scan')
+        axes[0].plot(x, npks_hi[o], '.-', label=hi_label)
+        axes[0].plot(x, npks_lo[o], '.-', label=lo_label)
+        axes[0].set_ylabel('npks ' + per)
         axes[0].set_title('Number of peaks | Corr = {:.3f}'.format(corr_npks))
         axes[0].legend()
 
-        axes[1].plot(x_hi[1:], log_sumI_hi[1:], '.-')
-        axes[1].plot(x_lo[1:], log_sumI_lo[1:], '.-')
+        axes[1].plot(x, log_sumI_hi[o], '.-')
+        axes[1].plot(x, log_sumI_lo[o], '.-')
         axes[1].set_title('Total intensity | Corr = {:.3f}'.format(corr_sumI))
-        axes[1].set_ylabel('log10(sumI) per scan')
+        axes[1].set_ylabel('log10(sumI) ' + per)
 
-        axes[2].plot(x_hi[1:], ratio_npks[1:], 'k.-')
+        axes[2].plot(x, ratio_npks[o], 'k.-')
         axes[2].axhline(1, color='gray', linestyle='--')
-        axes[2].set_ylabel('Ratio npks (hi/lo)')
+        axes[2].set_ylabel('npks ratio (hi/lo)')
         axes[2].set_xlabel(xlabel)
 
-        axes[3].plot(x_hi[1:], ratio_sumI[1:], 'k.-')
-        axes[3].axhline(1, color='gray', linestyle='--')
-        axes[3].set_ylabel('Ratio log10(sumI) (hi/lo)')
+        axes[3].plot(x, log_ratio_sumI[o], 'k.-')
+        axes[3].axhline(0, color='gray', linestyle='--')
+        axes[3].set_ylabel('log10(sumI hi / sumI lo)')
         axes[3].set_xlabel(xlabel)
 
         fig.suptitle(title, fontsize=14)
