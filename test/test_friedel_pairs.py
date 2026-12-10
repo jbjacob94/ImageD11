@@ -192,6 +192,26 @@ def test_global(sim, folder, pair_type):
     assert good > 0.85 * npos / 2
 
 
+def test_autoscale(sim, folder):
+    # unbalanced tolerances (loose angle, tight norm): ranking by tolerance
+    # units picks wrong omega mates; scaling by the pilot dispersion does not
+    res = {}
+    for auto in (False, True):
+        cf = sim.copy()
+        fpi = fp.FriedelPairIndexer(cf, make_dataset(folder), tol_eta=0.5,
+                                    tol_ang_g=3.0, tol_dg_rel=0.003,
+                                    autoscale=auto)
+        fpi.logger.setLevel(logging.WARNING)
+        _quiet(fpi.match_friedel_pairs, pair_type='omega', doplot=False)
+        res[auto] = pair_quality(cf, 'omega')
+        if auto:
+            assert fpi.scales['ang_g'] < 3.0
+    print('autoscale', res)
+    assert res[False][1] > 0
+    assert res[True][1] == 0
+    assert res[True][0] >= res[False][0]
+
+
 CHUNKS = [('omega', 'scans'),
           ('omega', 'frames'),
           ('eta', 'eta_bins'),
