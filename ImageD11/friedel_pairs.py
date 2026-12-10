@@ -31,6 +31,9 @@ from contextlib import contextmanager
 from tqdm import tqdm
 
 import scipy.spatial
+import scipy.sparse
+import scipy.sparse.csgraph
+import scipy.optimize
 
 from ImageD11 import columnfile, transform
 
@@ -710,13 +713,14 @@ class FriedelPairIndexer:
     tol_omega   : float -- deviation from the expected omega of the mate
                   (degrees, see _pair_angle_distance). np.inf to ignore.
     k_neighbours: int -- max number of candidates per peak (see match_pairs)
-    intensity_tie_window : None | float -- use intensity to choose between
-                  candidates that are about equally close: the candidates
-                  within this distance of a peak's closest candidate are
-                  ranked by intensity ratio |ln(I1/I2)|. The distance is in
-                  search-space units (see _search_space): 1 = one tolerance,
-                  e.g. 0.2 = 20 % of the tolerances.
+    intensity_weight : None | float -- weight of the intensity mismatch in
+                  the matching cost: cost = distance + intensity_weight *
+                  |ln(I1/I2)|. The distance is in search-space units
+                  (see _search_space): 1 = one tolerance. E.g. 0.3: an
+                  intensity ratio of e (x2.7) costs as much as 0.3 tolerance.
                   None (default): distance only. See match_pairs.
+    assignment  : 'greedy' (default) | 'optimal' -- how candidates are
+                  matched one-to-one, see match_pairs.
     autoscale   : bool -- if True, a pilot search with the tolerances
                   estimates the dispersion of the g direction and norm of
                   true pairs, and the search space is scaled by 3 sigma on
@@ -737,7 +741,8 @@ class FriedelPairIndexer:
     def __init__(self, cf, ds,
                  tol_gv=None, tol_eta=0.5, tol_logI=np.inf,
                  weights=None, n_steps=None, tol_ang_g=1.0, tol_dg_rel=0.01,
-                 tol_omega=np.inf, k_neighbours=8, intensity_tie_window=None,
+                 tol_omega=np.inf, k_neighbours=8, intensity_weight=None,
+                 assignment='greedy',
                  autoscale=False):
 
         self.cf      = cf
@@ -748,7 +753,8 @@ class FriedelPairIndexer:
         self.tol_dg_rel = tol_dg_rel
         self.tol_omega = tol_omega
         self.k_neighbours = k_neighbours
-        self.intensity_tie_window = intensity_tie_window
+        self.intensity_weight = intensity_weight
+        self.assignment = assignment
         self.autoscale = autoscale
         self.scales    = None     # filled by estimate_search_scales() if autoscale
         self.PeakSubsets = None   # filled by set_peak_subsets()
@@ -768,7 +774,7 @@ class FriedelPairIndexer:
             'cf: {cf_rows} peaks, '
             'tol_ang_g={tol_ang_g}, tol_dg_rel={tol_dg_rel}, '
             'tol_eta={tol_eta}, tol_omega={tol_omega}, tol_logI={tol_logI}, '
-            'k_neighbours={k}, intensity_tie_window={tie}, '
+            'k_neighbours={k}, intensity_weight={tie}, assignment={asg}, '
             'outputs={n_out} chunk(s))'.format(
                 cf_rows=self.cf.nrows if self.cf is not None else None,
                 tol_ang_g=self.tol_ang_g,
@@ -777,7 +783,8 @@ class FriedelPairIndexer:
                 tol_omega=self.tol_omega,
                 tol_logI=self.tol_logI,
                 k=self.k_neighbours,
-                tie=self.intensity_tie_window,
+                tie=self.intensity_weight,
+                asg=self.assignment,
                 n_out=len(self.outputs)))
 
     def set_peak_subsets(self, n_eta_bins=360, y0=None):
@@ -1210,7 +1217,8 @@ class FriedelPairIndexer:
                     tol_dg_rel   = self.tol_dg_rel,
                     tol_omega    = self.tol_omega,
                     k_neighbours = self.k_neighbours,
-                    intensity_tie_window  = self.intensity_tie_window,
+                    intensity_weight  = self.intensity_weight,
+                    assignment   = self.assignment,
                     scales       = self.scales,
                     n_threads    = n_threads,
                     t_max        = t_max,
@@ -1585,6 +1593,44 @@ def _greedy_match(rows, cols, cost):
         rows, cols = rows[keep], cols[keep]
     return np.concatenate(out_r), np.concatenate(out_c)
 
+def _optimal_match(rows, cols, cost):
+    """
+    Optimal 1-to-1 matching on candidate edges (rows[i], cols[i], cost[i]).
+    The candidate graph is split into connected components. A component with
+    a single edge is accepted as is. For the others, linear_sum_assignment
+    on the dense component matrix (missing edges: prohibitive cost) gives
+    the largest number of pairs, then the lowest total cost.
+    Components are small (clusters of candidates), so the dense matrices are.
+
+    Returns rows, cols of the accepted edges.
+    """
+    if len(rows) == 0:
+        return np.zeros(0, dtype=int), np.zeros(0, dtype=int)
+    nr, nc = rows.max() + 1, cols.max() + 1
+    graph = scipy.sparse.coo_matrix(
+        (np.ones(len(rows)), (rows, nr + cols)), shape=(nr + nc, nr + nc))
+    _, label = scipy.sparse.csgraph.connected_components(graph, directed=False)
+    comp = label[rows]
+    n_edges = np.bincount(comp)
+    single = n_edges[comp] == 1
+    out_r, out_c = [rows[single]], [cols[single]]
+    multi = np.nonzero(~single)[0]
+    multi = multi[np.argsort(comp[multi], kind='mergesort')]
+    cm = comp[multi]
+    bounds = np.r_[0, np.nonzero(np.diff(cm))[0] + 1, len(cm)]
+    big = 1e3 * (np.abs(cost).max() + 1.) * (n_edges.max() + 1)
+    for a, b in zip(bounds[:-1], bounds[1:]):
+        e = multi[a:b]
+        ur, ir = np.unique(rows[e], return_inverse=True)
+        uc, ic = np.unique(cols[e], return_inverse=True)
+        m = np.full((len(ur), len(uc)), big)
+        m[ir, ic] = cost[e]
+        i, j = scipy.optimize.linear_sum_assignment(m)
+        ok = m[i, j] < big
+        out_r.append(ur[i[ok]])
+        out_c.append(uc[j[ok]])
+    return np.concatenate(out_r), np.concatenate(out_c)
+
 def match_pairs(cf, idx1, idx2,
                 pair_type='omega',
                 tol_eta=0.5,
@@ -1593,7 +1639,8 @@ def match_pairs(cf, idx1, idx2,
                 tol_dg_rel=0.01,
                 tol_omega=np.inf,
                 k_neighbours=8,
-                intensity_tie_window=None,
+                intensity_weight=None,
+                assignment='greedy',
                 scales=None,
                 n_threads=1,
                 block_size=500000,
@@ -1632,27 +1679,33 @@ def match_pairs(cf, idx1, idx2,
                   candidates within the tolerances (clusters of near-identical
                   peaks in 2D scanning data). A warning is logged when the
                   k-th candidate of a peak still passes the tolerances.
-    intensity_tie_window : None | float -- use intensity to choose between
-                  candidates that are about equally close.
-                  None (default): candidates are ranked by their distance in
-                  the search space only.
-                  float w: for each reference peak, the candidates within w
-                  of its closest candidate (d <= d_min + w) count as equally
-                  close and are ranked by intensity: the one whose intensity
-                  is closest to the reference peak (smallest |ln(I1/I2)|)
-                  comes first. Candidates farther than d_min + w come after,
-                  ranked by distance. Distances are in search-space units,
-                  where 1 is one tolerance (see _search_space): w = 0.2 means
-                  "equally close within 20 % of the tolerance".
+    intensity_weight : None | float -- weight of the intensity mismatch in
+                  the matching cost:
+                      cost = distance + intensity_weight * |ln(I1/I2)|
+                  The distance is in search-space units, where 1 is one
+                  tolerance (see _search_space). E.g. 0.3: an intensity ratio
+                  of e (x2.7) costs as much as 0.3 tolerance.
+                  None (default): intensity is not used for matching (only
+                  as a filter, with tol_logI).
                   Useful for clusters of near-identical candidates (2D peaks
                   of the same reflection over neighbouring dty). The intensity
                   ratio of the two peaks of a pair also changes with absorption
-                  and beam profile: use with care.
+                  and beam profile: keep the weight moderate (<= 1). On the
+                  test simulation, 0.3-1 works; 3 lets intensity override the
+                  geometry (wrong hkl pairs).
+    assignment  : 'greedy' | 'optimal' -- one-to-one matching of the
+                  candidates.
+                  'greedy' (default): lowest cost first (_greedy_match).
+                  'optimal': per connected group of candidates, the largest
+                  number of pairs, then the lowest total cost
+                  (scipy.optimize.linear_sum_assignment, _optimal_match).
+                  Finds a few more pairs; with intensity_weight it also
+                  resolves clusters better. About 40 % slower.
     scales      : None | dict {'ang_g': deg, 'dg_rel': rel} -- search-space
                   scales for the g direction and norm (see _search_space).
                   None (default): the tolerances. They only change how
-                  candidates are ranked; the tolerances still decide which
-                  candidates are accepted.
+                  candidates are ranked (and the unit of intensity_weight);
+                  the tolerances still decide which candidates are accepted.
     n_threads   : int -- threads for the KD-tree queries (-1: all; needs
                   scipy >= 1.6, otherwise one thread)
     block_size  : int -- rows per KD-tree query block (memory)
@@ -1704,10 +1757,15 @@ def match_pairs(cf, idx1, idx2,
         ok[ok] = ~_wrong_omegas(cf, idx1[r[ok]], idx2[c[ok]])
         return ok
 
+    if assignment not in ('greedy', 'optimal'):
+        raise ValueError("assignment must be 'greedy' or 'optimal'")
+
     # -- 0. mutual nearest neighbours ----------------------------------
-    # skipped with intensity_tie_window: the matching cost is then not the distance
+    # greedy on distance only: such a pair is accepted anyway. Skipped when
+    # the cost is not the distance (intensity_weight) or with optimal
+    # assignment, which may pair these peaks differently.
     r0 = c0 = np.zeros(0, dtype=int)
-    if intensity_tie_window is None:
+    if intensity_weight is None and assignment == 'greedy':
         d12, j12 = _kdtree_query(scipy.spatial.cKDTree(space2), space1, 1, dist_max, n_threads)
         d21, j21 = _kdtree_query(scipy.spatial.cKDTree(space1), space2, 1,
                                  dist_max, n_threads)
@@ -1766,18 +1824,14 @@ def match_pairs(cf, idx1, idx2,
         r, c, d = (np.zeros(0, dtype=int), np.zeros(0, dtype=int),
                    np.zeros(0, dtype=float))
     cost = d
-    if intensity_tie_window is not None and len(r):
+    if intensity_weight is not None and len(r):
         dlnI = np.abs(np.log(np.maximum(cf.sum_intensity[idx1[r]], 1e-10)) -
                       np.log(np.maximum(cf.sum_intensity[idx2[c]], 1e-10)))
-        # per reference peak: candidates within w of its closest candidate
-        # are tied; their cost is moved into [dmin, dmin + w) and ordered by
-        # intensity mismatch. Other candidates keep cost = distance (> dmin + w).
-        w = float(intensity_tie_window)
-        dmin = np.full(len(idx1), np.inf)
-        np.minimum.at(dmin, r, d)
-        tied = d <= dmin[r] + w
-        cost = np.where(tied, dmin[r] + w * dlnI / (1. + dlnI), d)
-    r1, c1 = _greedy_match(r, c, cost)
+        cost = d + float(intensity_weight) * dlnI
+    if assignment == 'optimal':
+        r1, c1 = _optimal_match(r, c, cost)
+    else:
+        r1, c1 = _greedy_match(r, c, cost)
     _print('  step 1-2 : {} pairs from {} candidates'.format(len(r1), len(r)))
 
     rows = np.concatenate([r0, r1])
