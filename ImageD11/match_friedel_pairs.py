@@ -32,10 +32,10 @@ Pairing options JSON keys (all optional -- defaults shown):
     extended_bin_search: false
     n_workers          : -1            -1 -> all availables
     k_neighbours       : 8             (max candidates per peak)
-    intensity_tie_window: null         (null: off; float w: candidates whose
-                                        distance is within w of the closest
-                                        candidate (1 = one tolerance) are
-                                        ranked by intensity ratio)
+    intensity_weight   : null          (null: off; float w: matching cost =
+                                        distance + w |ln(I1/I2)|, distance in
+                                        tolerance units; keep w <= 1)
+    assignment         : "greedy"      ("greedy" | "optimal")
     timeout            : 120           (s, time limit per chunk; null: none)
     # slurm / cluster options
     slurm_partition    : "nice"
@@ -94,7 +94,8 @@ class Options:
         self.extended_bin_search = False
         self.n_workers           = -1
         self.k_neighbours        = 8
-        self.intensity_tie_window = None
+        self.intensity_weight    = None
+        self.assignment          = 'greedy'
         self.timeout             = 120     # None -> no time limit
         # -- slurm / cluster -------------------------------------------
         self.slurm_partition     = 'nice'
@@ -499,7 +500,8 @@ def match_friedel_pairs_pipeline(dsfile,
             tol_logI = opts.tol_logI_value,
             tol_omega = opts.tol_omega_value,
             k_neighbours = getattr(opts, 'k_neighbours', 8),
-            intensity_tie_window = getattr(opts, 'intensity_tie_window', None),
+            intensity_weight = getattr(opts, 'intensity_weight', None),
+            assignment = getattr(opts, 'assignment', 'greedy'),
             tol_ang_g  = opts.tol_ang_g,
             tol_dg_rel = opts.tol_dg_rel)
  

@@ -294,6 +294,16 @@ def test_quadruplets(sim, folder):
     assert (qid > -1).sum() == q3.size
 
 
+def test_optimal_match():
+    # greedy takes (0,0) first and leaves row 1 unpaired; the optimal
+    # assignment pairs both rows. (2,2) is a single-edge component.
+    r = np.array([0, 0, 1, 2])
+    c = np.array([0, 1, 0, 2])
+    d = np.array([1.0, 1.1, 1.05, 0.3])
+    rows, cols = fp._greedy_match(r, c, d)
+    assert sorted(zip(rows.tolist(), cols.tolist())) == [(0, 0), (2, 2)]
+    rows, cols = fp._optimal_match(r, c, d)
+    assert sorted(zip(rows.tolist(), cols.tolist())) == [(0, 1), (1, 0), (2, 2)]
 @pytest.mark.parametrize('use_dty', [True, False])
 def test_locate_quadruplets(sim, folder, use_dty):
     # use_dty=False: rays only, as for box beam
