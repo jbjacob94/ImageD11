@@ -1775,6 +1775,8 @@ def _optimal_match(rows, cols, cost, max_component_size=2000):
     n_nodes = np.bincount(label)              # peaks (rows + columns) per component
     fallback = []
     for a, b in zip(bounds[:-1], bounds[1:]):
+        if b == a:          # no component with more than one edge
+            continue
         e = multi[a:b]
         if max_component_size is not None and \
                 n_nodes[comp[e[0]]] > max_component_size:
