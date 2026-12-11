@@ -562,76 +562,36 @@ class PeakSubsets:
         # return sorted indices
         return np.sort(b1), np.sort(b2)
 
-    def check_symmetry(self, subset_type=None):
+    def check_dty_symmetry(self):
         """
-        Plot N_peaks and total intensity of mirror subsets side by side, and
-        their hi/lo ratios, to check that the two members of each pair match.
+        Plot N_peaks and total intensity of mirror dty scans (y0+dy, y0-dy)
+        side by side, and their hi/lo ratios, to check the alignment (y0).
+        Needs sort_by_sinogram() first (full 360 deg acquisition).
 
-        subset_type : 'scans'          : dty scans (y0+dy, y0-dy), x = |dty - y0|
-                      'eta_bins'       : eta bins (eta, eta+180), for eta-pairs
-                      'minus_eta_bins' : eta bins (eta, -eta), for horizontal pairs
-                      None (default)   : 'scans' after sort_by_sinogram(),
-                                         'eta_bins' after sort_by_eta()
-        For eta bins, both members of a pair are plotted at the eta of the
-        hi bin (eta > 0); the lo bin is at eta - 180 ('eta_bins') or -eta
-        ('minus_eta_bins').
+        If y0 is right, mirror scans hold the same diffraction: npks ratio ~ 1,
+        log10 intensity ratio ~ 0. A trend with |dty - y0| points to a wrong
+        y0; isolated outliers to a beam problem or sample movement.
 
-        If alignment is correct, values should match between mirror subsets
-        (npks ratio ~ 1, log10 intensity ratio ~ 0). A mismatch suggests a wrong
-        y0 (scans), a beam or detector centre issue (eta bins), or sample
-        movement during the scan.
+        The eta-bin version was removed: counts per eta bin mostly reflect the
+        detector coverage (module gaps, edges, beamstop), which is not
+        centrosymmetric about the beam centre, so it has no diagnostic value.
+        Use plot_selection() to see how the eta-bin subsets are built.
 
         Returns fig, axes.
         """
-        # -- subset type -------------------------------------------------------
-        if subset_type is None:
-            if self.scans_LUT is not None:
-                subset_type = 'scans'
-            elif self.eta_bins_LUT is not None:
-                subset_type = 'eta_bins'
-            else:
-                raise RuntimeError(
-                    'No LUT found. Run sort_by_sinogram() or sort_by_eta() first.')
-        if subset_type not in ('scans', 'eta_bins', 'minus_eta_bins'):
-            raise ValueError(
-                "subset_type must be 'scans', 'eta_bins' or 'minus_eta_bins', "
-                "got {}".format(subset_type))
-        lut = getattr(self, subset_type + '_LUT', None)
+        lut = self.scans_LUT
         if lut is None:
             raise RuntimeError(
-                "Lookup table {}_LUT not found. Run {} first.".format(
-                    subset_type, 'sort_by_sinogram()' if subset_type == 'scans'
-                    else 'sort_by_eta()'))
-
+                'scans_LUT not found. Run sort_by_sinogram() first.')
         self.find_valid_subsets()
-        pairs = getattr(self, subset_type + '_subsets')
-        valid = getattr(self, 'valid_' + subset_type + '_subsets').copy()
+        pairs = self.scans_subsets
+        valid = self.valid_scans_subsets.copy()
 
-        # -- mode-specific setup -----------------------------------------------
-        name = str(self.dataset.dsname)
-        if subset_type == 'scans':
-            id_hi  = np.array([p.yi_hi for p in pairs])
-            id_lo  = np.array([p.yi_lo for p in pairs])
-            valid &= id_hi != id_lo        # central scan paired with itself
-            x      = np.abs(self.ybincens[id_hi] - self.dataset.y0)
-            xlabel = '|dty - y0|'
-            lo_label, hi_label = 'lo side (dty < y0)', 'hi side (dty > y0)'
-            per    = 'per scan'
-            title  = 'dty symmetry - ' + name
-        else:
-            id_hi  = np.array([p.ei_hi for p in pairs])
-            id_lo  = np.array([p.ei_lo for p in pairs])
-            x      = self.ebincens[id_hi]
-            lo_label, hi_label = 'lo bin (eta < 0)', 'hi bin (eta > 0)'
-            per    = 'per eta bin'
-            if subset_type == 'eta_bins':
-                xlabel = 'eta of hi bin (deg); lo bin at eta - 180'
-                title  = 'eta-pair symmetry (eta, eta+180) - ' + name
-            else:
-                xlabel = 'eta of hi bin (deg); lo bin at -eta'
-                title  = 'horizontal symmetry (eta, -eta) - ' + name
+        id_hi = np.array([p.yi_hi for p in pairs])
+        id_lo = np.array([p.yi_lo for p in pairs])
+        valid &= id_hi != id_lo            # central scan paired with itself
+        x = np.abs(self.ybincens[id_hi] - self.dataset.y0)
 
-        # -- data extraction ---------------------------------------------------
         def _get(ids, field):
             return np.array([getattr(lut[i], field) if v else np.nan
                              for i, v in zip(ids, valid)], dtype=float)
@@ -646,30 +606,29 @@ class PeakSubsets:
 
         ok = valid & np.isfinite(log_ratio_sumI)
         if ok.sum() < 2:
-            logger.warning('[check_symmetry] fewer than 2 valid pairs in %s',
-                           subset_type)
+            logger.warning('[check_dty_symmetry] fewer than 2 valid scan pairs')
             corr_npks = corr_sumI = np.nan
         else:
             corr_npks = np.corrcoef(npks_hi[ok], npks_lo[ok])[0, 1]
             corr_sumI = np.corrcoef(log_sumI_hi[ok], log_sumI_lo[ok])[0, 1]
 
-        # -- plot --------------------------------------------------------------
         import matplotlib.pyplot as plt   # not at import: needs a backend
         fig, axes = plt.subplots(2, 2, figsize=(12, 8), sharex=True)
         axes = axes.flatten()
         o = np.argsort(x)
         x = x[o]
+        xlabel = '|dty - y0|'
 
-        axes[0].plot(x, npks_hi[o], '.-', label=hi_label)
-        axes[0].plot(x, npks_lo[o], '.-', label=lo_label)
-        axes[0].set_ylabel('npks ' + per)
+        axes[0].plot(x, npks_hi[o], '.-', label='hi side (dty > y0)')
+        axes[0].plot(x, npks_lo[o], '.-', label='lo side (dty < y0)')
+        axes[0].set_ylabel('npks per scan')
         axes[0].set_title('Number of peaks | Corr = {:.3f}'.format(corr_npks))
         axes[0].legend()
 
         axes[1].plot(x, log_sumI_hi[o], '.-')
         axes[1].plot(x, log_sumI_lo[o], '.-')
         axes[1].set_title('Total intensity | Corr = {:.3f}'.format(corr_sumI))
-        axes[1].set_ylabel('log10(sumI) ' + per)
+        axes[1].set_ylabel('log10(sumI) per scan')
 
         axes[2].plot(x, ratio_npks[o], 'k.-')
         axes[2].axhline(1, color='gray', linestyle='--')
@@ -681,10 +640,136 @@ class PeakSubsets:
         axes[3].set_ylabel('log10(sumI hi / sumI lo)')
         axes[3].set_xlabel(xlabel)
 
-        fig.suptitle(title, fontsize=14)
+        fig.suptitle('dty symmetry - ' + str(self.dataset.dsname), fontsize=14)
         plt.tight_layout()
-
         return fig, axes
+
+    def _selection_ids(self, subset_type, check_empty=True):
+        """
+        Pair id of each bin for plot_selection: 1D over ybincens ('scans'),
+        ebincens ('eta_bins', 'minus_eta_bins'), or 2D (n_omega, n_dty)
+        ('frames'). NaN for bins in no pair. Pairs where a member has no
+        peaks are flagged in `empty` when check_empty and the LUT exists.
+        """
+        pairs = getattr(self, subset_type + '_subsets', None)
+        if pairs is None:
+            raise RuntimeError(
+                '{}_subsets not found (half acquisition?)'.format(subset_type))
+        valid = None
+        if check_empty and getattr(self, subset_type + '_LUT', None) is not None:
+            self.find_valid_subsets()
+            valid = getattr(self, 'valid_' + subset_type + '_subsets')
+        if subset_type == 'frames':
+            ids = np.full((len(self.obincens), len(self.ybincens)), np.nan)
+            members = [((p.omi_A, p.yi_A), (p.omi_B, p.yi_B)) for p in pairs]
+        elif subset_type == 'scans':
+            ids = np.full(len(self.ybincens), np.nan)
+            members = [(p.yi_hi, p.yi_lo) for p in pairs]
+        else:
+            ids = np.full(len(self.ebincens), np.nan)
+            members = [(p.ei_hi, p.ei_lo) for p in pairs]
+        empty = np.zeros(ids.shape, dtype=bool)
+        for pid, (a, b) in enumerate(members):
+            ids[a] = ids[b] = pid
+            if valid is not None and not valid[pid]:
+                empty[a] = empty[b] = True
+        return ids, empty
+
+    def plot_selection(self, subset_type='scans', show_empty=False, ax=None,
+                       cmap='viridis', bin_edges=True):
+        """
+        Show how the mirror subsets are built over the whole dataset, coloured
+        by pair id (both members of a pair have the same colour).
+
+        subset_type : 'scans'  : omega x dty map, one band per dty scan,
+                                 pair 0 at the centre (y0, dashed line)
+                      'frames' : omega x dty map, one cell per frame
+                      'eta_bins', 'minus_eta_bins' : eta circle (-180, 180 deg),
+                                 0 at the top, one slice per eta bin
+        show_empty : if True, pairs with an empty member are shown in grey
+                     (needs the lookup table: sort_by_sinogram / sort_by_eta)
+        ax : optional matplotlib axes (polar for eta bins).
+        bin_edges : draw lines between bins: radial lines between eta bins,
+                    horizontal lines between dty scans (not for frames).
+        cmap : colormap name (default 'viridis'). For frames, the colour is
+               pair id modulo n_omega on a map of n_omega colours, i.e. the
+               omega bin of the first member: the second member, at
+               omega + 180, has the same colour.
+
+        Returns fig, ax.
+        """
+        if subset_type not in ('scans', 'frames', 'eta_bins', 'minus_eta_bins'):
+            raise ValueError(
+                "subset_type must be 'scans', 'frames', 'eta_bins' or "
+                "'minus_eta_bins', got {}".format(subset_type))
+        import matplotlib.pyplot as plt   # not at import: needs a backend
+        ids, empty = self._selection_ids(subset_type, show_empty)
+        polar = subset_type in ('eta_bins', 'minus_eta_bins')
+        if ax is None:
+            fig = plt.figure(figsize=(6, 6) if polar else (9, 5))
+            ax = fig.add_subplot(111, projection='polar' if polar else None)
+        else:
+            fig = ax.figure
+        name = str(self.dataset.dsname)
+
+        if polar:
+            ncyc = None
+            theta = np.radians(self.ebinedges)
+            r = np.array([0.6, 1.0])
+            vals = np.ma.masked_invalid(np.where(empty, np.nan, ids))[None, :]
+            m = ax.pcolormesh(theta, r, vals, cmap=cmap, shading='flat')
+            if bin_edges:          # radial lines between eta bins
+                ax.vlines(theta, r[0], r[1], colors='k',
+                          linewidth=0.5 if len(theta) <= 73 else 0.2)
+            if empty.any():
+                ax.pcolormesh(theta, r, np.ma.masked_where(~empty, empty)[None, :],
+                              cmap='Greys', vmin=0, vmax=2, shading='flat')
+            ax.set_theta_zero_location('N')
+            ax.grid(False)
+            tg = np.arange(0, 360, 45)
+            ax.set_thetagrids(tg, ['{:d}'.format(int((t + 180) % 360 - 180))
+                                   for t in tg])
+            ax.set_yticks([])
+            ax.set_ylim(0, 1)
+            mate = 'eta + 180' if subset_type == 'eta_bins' else '-eta'
+            ax.set_title('{}: eta bin and bin at {} - {}'.format(
+                subset_type, mate, name))
+        else:
+            oe, ye = self.obinedges, self.ybinedges
+            ncyc = None
+            if subset_type == 'frames':
+                ncyc = len(self.obincens)
+                cmap = plt.get_cmap(cmap, ncyc)   # ncyc discrete colours
+                ids = ids % ncyc
+            if subset_type == 'scans':
+                vals = np.where(empty, np.nan, ids)[None, :]
+                emp  = empty[None, :]
+                xe   = np.array([oe[0], oe[-1]])
+            else:
+                vals = np.where(empty, np.nan, ids)
+                emp  = empty
+                xe   = oe
+            # pcolormesh takes C of shape (ny, nx): rows are dty, columns omega
+            m = ax.pcolormesh(xe, ye, np.ma.masked_invalid(vals).T, cmap=cmap,
+                              shading='flat',
+                              vmin=None if ncyc is None else -0.5,
+                              vmax=None if ncyc is None else ncyc - 0.5)
+            if emp.any():
+                ax.pcolormesh(xe, ye, np.ma.masked_where(~emp, emp).T,
+                              cmap='Greys', vmin=0, vmax=2, shading='flat')
+            if bin_edges and subset_type == 'scans':
+                ax.hlines(ye, oe[0], oe[-1], colors='k',
+                          linewidth=0.5 if len(ye) <= 101 else 0.2)
+            ax.axhline(self.dataset.y0, color='r', linestyle='--', label='y0')
+            ax.set_xlim(oe[0], oe[-1])
+            ax.set_ylim(ye[0], ye[-1])
+            ax.set_xlabel('omega (deg)')
+            ax.set_ylabel('dty')
+            ax.legend(loc='upper right')
+            ax.set_title('{} - {}'.format(subset_type, name))
+        label = 'pair id' if ncyc is None else 'pair id mod {} (n_omega)'.format(ncyc)
+        fig.colorbar(m, ax=ax, label=label, pad=0.1 if polar else 0.02)
+        return fig, ax
 
 
 def _rle1(a):

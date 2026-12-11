@@ -365,15 +365,14 @@ def _run_pair_type(pair_type, FPIndexer, opts, cf, ds,
  
         FPIndexer.set_peak_subsets(n_eta_bins=opts.n_eta_bins, y0 = opts.y0)
         FPIndexer.sort_peak_subsets(pair_type=pair_type)
-        # symmetry check figure
-        try:
-            fig_sym, _ = FPIndexer.PeakSubsets.check_symmetry()
-            _save_figure(fig_sym,
-                         _figure_path(dsfile,
-                                      '{}_pair_symmetry'.format(pair_type)),
-                         logger)
-        except Exception as e:
-            logger.warning('check_symmetry failed: %s', e)
+        # dty symmetry check figure (alignment, y0): scans only
+        if chunk_type == 'scans':
+            try:
+                fig_sym, _ = FPIndexer.PeakSubsets.check_dty_symmetry()
+                _save_figure(fig_sym,
+                             _figure_path(dsfile, 'dty_symmetry'), logger)
+            except Exception as e:
+                logger.warning('check_dty_symmetry failed: %s', e)
  
         cf_paired = FPIndexer.match_friedel_pairs_by_chunks(
             chunk_type=chunk_type,
