@@ -555,7 +555,7 @@ class columnfile(object):
         Same as updateGeometry, but each peak in a Friedel pair is computed
         from its own source position (omega, eta or horizontal pairs, in this
         order of priority, or pair_type). Also writes the source positions
-        'sx', 'sy'. Returns the pair type used.
+        'sx', 'sy'. Returns the pair type used and the pair residual.
         See ImageD11.friedel_pairs.update_geometry_fpairs for the options.
         """
         # imported here: friedel_pairs imports columnfile
