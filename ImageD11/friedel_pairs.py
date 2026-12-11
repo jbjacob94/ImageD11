@@ -2055,20 +2055,34 @@ def _greedy_disjoint(quads, nrows):
 #  Other tools to work with Friedel pairs
 # ---------------------------------------------
 def get_pairs(cf, pair_type='omega'):
-    """ returns (idx1, idx2) : index positions of pairs in cf """
+    """
+    returns (idx1, idx2) : index positions of pairs in cf
+
+    Pair ids seen once or more than twice (cf filtered, merged or edited
+    after pairing) are dropped from the selection, with a warning: cf is
+    not changed. Without this, one bad id would shift every following pair
+    onto the wrong partner.
+    """
     pair_id_name = pair_type + '_pair_id'
-    pair_id_col = cf.getcolumn(pair_id_name)        
+    pair_id_col = cf.getcolumn(pair_id_name)
     paired = np.flatnonzero(pair_id_col > -1)
-    if cf.sortedby == pair_id_name:
-        idx1  = paired[::2]
-        idx2  = paired[1::2]
-    else:
-    # sort so that pair_ids run [0,0,1,1,2,2,...] 
-        order = np.argsort(pair_id_col[paired], kind='stable')
-        idx1  = paired[order][::2]
-        idx2  = paired[order][1::2]
-    return idx1, idx2
-    
+    ids = pair_id_col[paired].astype(np.int64)
+    # sort so that pair_ids run [0,0,1,1,2,2,...]. cf.sortedby is only a
+    # hint (reorder does not reset it): check before trusting it
+    if not (cf.sortedby == pair_id_name and np.all(ids[1:] >= ids[:-1])):
+        order = np.argsort(ids, kind='stable')
+        paired = paired[order]
+        ids = ids[order]
+    if len(ids):
+        counts = np.bincount(ids)[ids]
+        bad = counts != 2
+        if bad.any():
+            logger.warning('get_pairs: %d %s pair ids are not on exactly two '
+                           'peaks (%d peaks): left out of the pairs',
+                           len(np.unique(ids[bad])), pair_type, bad.sum())
+            paired = paired[~bad]
+    return paired[::2], paired[1::2]
+
 
 def _pair_angle_distance(cf, idx1, idx2, pair_type='omega'):
     """
@@ -2571,7 +2585,8 @@ def _choose_geometry_pair_type(cf, pair_type=None):
 
 
 def update_geometry_fpairs(cf, ds=None, pair_type=None, add_xyz_lab=False,
-                           y0=None, dty_unit=None, min_det=1e-3):
+                           y0=None, dty_unit=None, min_det=1e-3,
+                           tol_pair=np.inf, doplot=False):
     """
     Update the diffraction geometry of (scanning-)3DXRD data with Friedel
     pairs: same as cf.updateGeometry(), but each paired peak is computed from
@@ -2580,6 +2595,18 @@ def update_geometry_fpairs(cf, ds=None, pair_type=None, add_xyz_lab=False,
 
     One pair type sets the whole geometry and the source positions, so that
     'sx', 'sy' and the corrected columns always come from the same pairs.
+
+    Pair residual (returned, degree, NaN for unpaired peaks), a check that
+    the two peaks belong together:
+    - omega pairs: x_1 + D.x_2 = 2 o_1 + (s_1 - s_2) d_1, so its component
+      normal to the plane (beam, ray) is twice the distance of the source
+      to the beam axis, seen from the detector: ~ beam size / distance in
+      scanning-3DXRD, up to the sample size / distance for box beam.
+    - eta and horizontal pairs: |2theta_1 - 2theta_2| after the correction
+      (both peaks have the same true 2theta). If the correction increases
+      its median, a warning says to check dty_unit and y0.
+    A wrong partner gives a large residual. Look at its histogram
+    (plot_geometry_update) to choose tol_pair.
     By default it is the first pair type found in cf, in the order
     omega, eta, horizontal; pair_type forces one.
 
@@ -2617,10 +2644,17 @@ def update_geometry_fpairs(cf, ds=None, pair_type=None, add_xyz_lab=False,
     dty_unit    : float, length of one dty unit in the unit of the detector
                   distance. Default: guess_dty_unit_from_ds(ds).
     min_det     : float, see locate_pairs_dty_omega
+    tol_pair    : float (degree), largest pair residual accepted. Pairs
+                  above it keep the uncorrected geometry and NaN in sx, sy.
+                  np.inf (default) keeps all pairs. See the pair residual.
+    doplot      : bool, plot the check of the update
+                  (plot_geometry_update)
 
     Returns
     -------
     pair_type : str, the pair type used
+    residual  : cf-length array, pair residual (degree), NaN for peaks that
+                are not in a pair of that type
     """
     if cf.parameters is None:
         raise ValueError('No parameters in cf')
@@ -2648,31 +2682,173 @@ def update_geometry_fpairs(cf, ds=None, pair_type=None, add_xyz_lab=False,
     out = comp.xyz2geometry(xyz, cf.omega, pars.get('t_x'), pars.get('t_y'),
                             pars.get('t_z'))
     i1, i2 = get_pairs(cf, pair_type)
+    nrows = cf.nrows
 
     if pair_type == 'omega':
         # parallax needs the tth of a source on the rotation axis
         cf.addcolumn(comp.xyz2geometry(xyz, cf.omega)[:, 0], 'tth')
         locate_pairs_parallax(cf, (i1, i2), ds, dty_unit=dty_unit)
-        R = np.diag([-1., -1., 1.])
-        xyz_1 = 0.5 * (xyz[i1] - xyz[i2].dot(R))
-        xyz[i2] = xyz_1.dot(-R)
+        D = np.array([-1., -1., 1.])
+        xyz_1 = 0.5 * (xyz[i1] - xyz[i2] * D)
+        # residual: component of x_1 + D x_2 normal to the (beam, ray)
+        # plane, as an angle seen from the detector
+        v = xyz[i1] + xyz[i2] * D
+        dist = np.sqrt((xyz_1 * xyz_1).sum(axis=1))
+        nrm = np.stack((np.zeros(len(i1)), -xyz_1[:, 2], xyz_1[:, 1]), axis=1)
+        nrm_len = np.sqrt((nrm * nrm).sum(axis=1))
+        with np.errstate(invalid='ignore', divide='ignore'):
+            res = np.degrees(0.5 * np.abs((v * nrm).sum(axis=1)) /
+                             (nrm_len * dist))
+        del v, nrm
+        xyz[i2] = xyz_1 * -D
         xyz[i1] = xyz_1
         del xyz_1
         idx = np.concatenate((i1, i2))
+        out_pairs = comp.xyz2geometry(xyz[idx], cf.omega[idx])
     else:
         sx, sy = locate_pairs_dty_omega(cf, (i1, i2), ds, y0, min_det=min_det)
         idx = np.concatenate((i1, i2))
-        idx = idx[np.isfinite(sx[idx])]
         w = np.radians(cf.omega[idx] * pars.get('omegasign'))
         # source at the beam centre: lab (lx, 0, 0), lx = (R(w).s)_x
         xyz[idx, 0] -= (sx[idx] * np.cos(w) - sy[idx] * np.sin(w)) * dty_unit
-    out[idx] = comp.xyz2geometry(xyz[idx], cf.omega[idx])
+        out_pairs = comp.xyz2geometry(xyz[idx], cf.omega[idx])
+        # residual: both peaks of a pair have the same true 2theta, which
+        # the source correction must restore
+        n = len(i1)
+        res = np.abs(out_pairs[:n, 0] - out_pairs[n:, 0])
+        # the correction must reduce it, otherwise the source positions are
+        # wrong (dty_unit, y0)
+        res_raw = np.abs(out[i1, 0] - out[i2, 0])
+        ok = np.isfinite(res) & np.isfinite(res_raw)
+        if ok.any() and np.median(res[ok]) > np.median(res_raw[ok]):
+            logger.warning('update_geometry_fpairs: the correction increases '
+                           'the %s pair mismatch (median %.3g -> %.3g deg). '
+                           'Check dty_unit and y0.', pair_type,
+                           np.median(res_raw[ok]), np.median(res[ok]))
+
+    # keep the pairs: finite and below tol_pair (np.inf keeps all, except
+    # pairs that could not be located)
+    keep = np.isfinite(res) & (res <= tol_pair)
+    if tol_pair == np.inf:
+        keep |= np.isfinite(out_pairs[:len(i1), 0]) & np.isfinite(
+            out_pairs[len(i1):, 0])
+    nbad = len(i1) - keep.sum()
+    if nbad:
+        logger.warning('update_geometry_fpairs: %d of %d %s pairs above '
+                       'tol_pair or not located: uncorrected geometry',
+                       nbad, len(i1), pair_type)
+    keep2 = np.concatenate((keep, keep))
+    out[idx[keep2]] = out_pairs[keep2]
+    del out_pairs
+    for name in ('sx', 'sy'):
+        col = cf.getcolumn(name).copy()
+        col[idx[~keep2]] = np.nan
+        cf.addcolumn(col, name)
+    resid = np.full(nrows, np.nan)
+    resid[i1] = res
+    resid[i2] = res
     if 'sz' in cf.titles:
         cf.sz[:] = np.nan
+    _check_source_scale(cf, idx[keep2], pair_type)
 
     for i, name in enumerate(("tth", "eta", "ds", "gx", "gy", "gz")):
         cf.addcolumn(out[:, i], name)
     if add_xyz_lab:
+        xyz_raw = comp.sf2xyz(sc, fc)
+        xyz[idx[~keep2]] = xyz_raw[idx[~keep2]]
+        del xyz_raw
         for i, name in enumerate(('xl', 'yl', 'zl')):
             cf.addcolumn(xyz[:, i], name)
+    if doplot:
+        plot_geometry_update(cf, resid, tol_pair=tol_pair)
+    return pair_type, resid
     return pair_type
+
+
+def _check_source_scale(cf, idx, pair_type, low=0.01, high=3.):
+    """ warn when the source positions do not match the dty scan range:
+    usually a wrong dty_unit (or y0) """
+    if 'dty' not in cf.titles or len(idx) == 0:
+        return
+    half_range = 0.5 * np.ptp(cf.dty)
+    if not half_range > 0:
+        return
+    r = np.sqrt(cf.sx[idx] ** 2 + cf.sy[idx] ** 2)
+    r = r[np.isfinite(r)]
+    if len(r) == 0:
+        return
+    ratio = np.median(r) / half_range
+    if ratio > high or ratio < low:
+        logger.warning('update_geometry_fpairs: median source distance to '
+                       'the rotation axis (%g) is %.3g x half the dty range '
+                       '(%g), from %s pairs. Check dty_unit and y0.',
+                       np.median(r), ratio, half_range, pair_type)
+
+
+def _raw_tth(cf):
+    """ 2theta as cf.updateGeometry() gives it (no pair correction) """
+    pars = cf.parameters
+    if "sc" in cf.titles and "fc" in cf.titles:
+        sc, fc = cf.sc, cf.fc
+    else:
+        sc, fc = cf.xc, cf.yc
+    comp = transform.Ctransform(pars.parameters)
+    return comp.xyz2geometry(comp.sf2xyz(sc, fc), cf.omega, pars.get('t_x'),
+                             pars.get('t_y'), pars.get('t_z'))[:, 0]
+
+
+def plot_geometry_update(cf, residual, tol_pair=np.inf, bins=200, zoom=0.1):
+    """
+    Check of update_geometry_fpairs, on the peaks with a finite pair
+    residual (residual: cf-length array returned by update_geometry_fpairs):
+    - corrected minus raw 2theta against raw 2theta: the shift should be
+      smooth in 2theta (sample size / distance); isolated points far from
+      the band are suspicious pairs;
+    - histogram of the pair residual, with tol_pair;
+    - 2theta histograms of the most populated ring (+- zoom degree) before
+      and after the correction: the ring should get narrower.
+    """
+    import matplotlib.pyplot as plt   # not at import: needs a backend
+    residual = np.asarray(residual)
+    if len(residual) != cf.nrows:
+        raise ValueError('residual must be the cf-length array returned by '
+                         'update_geometry_fpairs')
+    m = np.isfinite(residual)
+    tth_raw = _raw_tth(cf)[m]
+    tth = cf.tth[m]
+    res = residual[m]
+    fig, axes = plt.subplots(1, 3, figsize=(16, 4.5))
+    ax = axes[0]
+    ax.hist2d(tth_raw, tth - tth_raw, bins=bins, cmin=1, rasterized=True)
+    ax.set(xlabel=r'raw $2\theta$ ($^\circ$)',
+           ylabel=r'corrected - raw $2\theta$ ($^\circ$)',
+           title='2theta shift')
+    ax = axes[1]
+    pos = res[res > 0]
+    if len(pos):
+        edges = np.logspace(np.log10(pos.min()), np.log10(pos.max()) + 1e-9,
+                            bins // 2)
+        ax.hist(pos, bins=edges, color='steelblue')
+        ax.set_xscale('log')
+    if np.isfinite(tol_pair):
+        ax.axvline(tol_pair, color='firebrick', ls='--',
+                   label='tol_pair = %g' % tol_pair)
+        ax.legend()
+    ax.set(xlabel=r'pair residual ($^\circ$)', ylabel='peaks',
+           title='pair residual (N = %d peaks)' % m.sum())
+    ax = axes[2]
+    # zoom on the most populated ring
+    fine = np.arange(tth.min(), tth.max() + 0.005, 0.005)
+    h, _ = np.histogram(tth, bins=fine)
+    c = fine[np.argmax(h)] + 0.0025
+    edges = np.linspace(c - zoom, c + zoom, bins // 2)
+    centres = 0.5 * (edges[1:] + edges[:-1])
+    for data, label, color in ((tth_raw, 'raw', 'tab:blue'),
+                               (tth, 'corrected', 'tab:orange')):
+        h, _ = np.histogram(data, bins=edges)
+        ax.plot(centres, h, '-', color=color, label=label)
+    ax.set(xlabel=r'$2\theta$ ($^\circ$)', ylabel='peaks',
+           title=r'strongest ring, $2\theta$ = %.3f$^\circ$' % c)
+    ax.legend()
+    plt.tight_layout()
+    return fig, axes

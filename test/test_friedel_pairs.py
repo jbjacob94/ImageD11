@@ -364,7 +364,9 @@ def test_update_geometry_fpairs(sim, folder, pair_type):
     paired = cf.getcolumn(pair_type + '_pair_id') >= 0
     ds_true = np.sqrt(cf.h ** 2 + cf.k ** 2 + cf.l ** 2) / 4.05
     raw = np.abs(cf.ds - ds_true) / ds_true
-    assert cf.updateGeometry_fpairs(ds=ds, dty_unit=1.) == pair_type
+    used, resid = cf.updateGeometry_fpairs(ds=ds, dty_unit=1.)
+    assert used == pair_type
+    assert np.isfinite(resid[paired]).all() and np.isnan(resid[~paired]).all()
     new = np.abs(cf.ds - ds_true) / ds_true
     print(pair_type, 'median |dd/d|', np.median(raw[paired]),
           '->', np.median(new[paired]))
