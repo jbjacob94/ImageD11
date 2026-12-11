@@ -322,8 +322,13 @@ def test_optimal_match():
     d = np.array([1.0, 1.1, 1.05, 0.3])
     rows, cols = fp._greedy_match(r, c, d)
     assert sorted(zip(rows.tolist(), cols.tolist())) == [(0, 0), (2, 2)]
-    rows, cols = fp._optimal_match(r, c, d)
+    rows, cols, n_fallback = fp._optimal_match(r, c, d)
     assert sorted(zip(rows.tolist(), cols.tolist())) == [(0, 1), (1, 0), (2, 2)]
+    assert n_fallback == 0
+    # the 4-peak group exceeds max_component_size=3: greedy fallback
+    rows, cols, n_fallback = fp._optimal_match(r, c, d, max_component_size=3)
+    assert sorted(zip(rows.tolist(), cols.tolist())) == [(0, 0), (2, 2)]
+    assert n_fallback == 1
 @pytest.mark.parametrize('use_dty', [True, False])
 def test_locate_quadruplets(sim, folder, use_dty):
     # use_dty=False: rays only, as for box beam
