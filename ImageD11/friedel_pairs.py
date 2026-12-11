@@ -2228,6 +2228,33 @@ def guess_dty_unit_from_ds(ds, default=1.):
     return default
 
 
+def _omegasign(cf):
+    """ omegasign from cf.parameters (1 when there are no parameters) """
+    pars = getattr(cf, 'parameters', None)
+    if pars is None:
+        return 1.
+    s = pars.get('omegasign')
+    return 1. if s is None else float(s)
+
+
+def _omega_rad(cf, idx=slice(None)):
+    """
+    Rotation angle omega * omegasign in radians: the same omega convention
+    in all the locate functions and in update_geometry_fpairs (as
+    transform.compute_geometry).
+    """
+    return np.radians(cf.omega[idx] * _omegasign(cf))
+
+
+def _resolve_dty_unit(ds, dty_unit):
+    """ dty_unit priority: argument, then guessed from ds, then 1 (micron) """
+    if dty_unit is not None:
+        return dty_unit
+    if ds is not None:
+        return guess_dty_unit_from_ds(ds)
+    return 1.
+
+
 def _resolve_y0(ds, y0):
     """ y0 priority: argument, then ds.y0, then 0 """
     if y0 is None and ds is not None:
@@ -2259,7 +2286,8 @@ def locate_pairs_dty_omega(cf, pairs, ds=None, y0=None, min_det=1e-3):
     Each peak gives one linear equation (scanning-3DXRD only: the source is in
     the beam):
         dty - y0 = -(sx sin(omega) + sy cos(omega))
-    and the two equations of a pair are solved exactly.
+    and the two equations of a pair are solved exactly. omega is multiplied
+    by omegasign from cf.parameters, as in all the locate functions.
 
     Not for box beam: dty does not constrain the position, and one pair has
     too few equations (use locate_quadruplets). Not for omega-pairs either:
@@ -2286,8 +2314,8 @@ def locate_pairs_dty_omega(cf, pairs, ds=None, y0=None, min_det=1e-3):
     """
     i1, i2 = [np.asarray(i, dtype=np.intp) for i in pairs]
     y0 = _resolve_y0(ds, y0)
-    r1 = np.radians(cf.omega[i1])
-    r2 = np.radians(cf.omega[i2])
+    r1 = _omega_rad(cf, i1)
+    r2 = _omega_rad(cf, i2)
     # (sin w, cos w).(sx, sy) = y0 - dty, solved by Cramer's rule: no 2x2
     # matrix stack (memory), and no LinAlgError on a singular pair
     s1, c1, s2, c2 = np.sin(r1), np.cos(r1), np.sin(r2), np.cos(r2)
@@ -2306,7 +2334,7 @@ def locate_pairs_dty_omega(cf, pairs, ds=None, y0=None, min_det=1e-3):
     return sx, sy
 
 
-def locate_pairs_parallax(cf, pairs, ds=None, y0=None, dty_unit=1.):
+def locate_pairs_parallax(cf, pairs, ds=None, y0=None, dty_unit=None):
     """
     Locate the source of omega-pairs from the two-theta parallax, and write
     the result into cf as columns 'sx' and 'sy' (NaN for peaks that are not
@@ -2328,15 +2356,18 @@ def locate_pairs_parallax(cf, pairs, ds=None, y0=None, dty_unit=1.):
     The tth columns must be the raw ones (grain at the origin), not those
     from update_geometry_fpairs. The result does not depend on y0:
     dty_1 - y0 = -(dty_2 - y0) for the two peaks of a pair, so only
-    dty_1 - dty_2 is used. ds and y0 are kept for compatibility and are
-    not used.
+    dty_1 - dty_2 is used. y0 is kept for compatibility and is not used.
+    omega is multiplied by omegasign from cf.parameters.
 
+    ds       : ImageD11.sinograms.dataset (optional), for the dty unit
     dty_unit : float, length of one dty unit in the unit of the detector
-               distance. Default 1: dty in the same unit as the distance
-               (micron). Use 1000 for dty in mm, or
-               guess_dty_unit_from_ds(ds). (sx, sy) are returned in dty units.
+               distance (1 for micron, 1000 for mm). Default: guessed from
+               ds.dtymotor (guess_dty_unit_from_ds; micron, with a warning,
+               for an unknown motor), or 1 without ds. (sx, sy) are returned
+               in dty units.
     """
     i1, i2 = [np.asarray(i, dtype=np.intp) for i in pairs]
+    dty_unit = _resolve_dty_unit(ds, dty_unit)
     L = cf.parameters.get('distance') / dty_unit     # in dty units
 
     # check tth has not been updated before. otherwise, relocation will fail
@@ -2357,7 +2388,7 @@ def locate_pairs_parallax(cf, pairs, ds=None, y0=None, dty_unit=1.):
     # i1 source is at xlab = -dx, ylab = y0 - dty_1 = -dy;  i2 at +dx, +dy
 
     # -- averaged rotation (omega_2 ~ omega_1 + 180) --
-    r  = np.radians(cf.omega)
+    r  = _omega_rad(cf)
     co, so = np.cos(r), np.sin(r)
     co_av  = (co[i1] - co[i2]) / 2
     so_av  = (so[i1] - so[i2]) / 2
@@ -2378,7 +2409,7 @@ locate_omega_pairs = locate_pairs_parallax
 
 
 def locate_quadruplets(cf, quads, ds=None, y0=None, use_dty=None,
-                       dty_unit=1., block_size=100000):
+                       dty_unit=None, block_size=100000):
     """
     Locate the source of each quadruplet (see
     FriedelPairIndexer.match_quadruplets) by least squares, and write the
@@ -2408,15 +2439,17 @@ def locate_quadruplets(cf, quads, ds=None, y0=None, use_dty=None,
               and dty for scanning data
     quads   : (M, 4) int array of cf indices, as returned by
               match_quadruplets: [p, omega mate, eta mate, horizontal mate]
-    ds      : ImageD11.sinograms.dataset (optional), for its y0
+    ds      : ImageD11.sinograms.dataset (optional), for its y0 and the
+              dty unit
     y0      : float, dty of the rotation axis. Priority: this argument, then
               ds.y0, then 0. For box beam, y0 is the dty of the
               measurement (or leave cf without a dty column).
     use_dty : bool, add the beam equations (scanning-3DXRD). Default: True
               when cf has a dty column that varies, else False.
     dty_unit : float, length of one dty unit in the unit of the detector
-              distance. Default 1: dty in the same unit as the distance
-              (micron). Use 1000 for dty in mm, or guess_dty_unit_from_ds(ds).
+              distance (1 for micron, 1000 for mm). Default: guessed from
+              ds.dtymotor (guess_dty_unit_from_ds; micron, with a warning,
+              for an unknown motor), or 1 without ds.
     block_size : int, quadruplets fitted at once (memory ~0.5 kB each)
 
     Returns
@@ -2445,7 +2478,7 @@ def locate_quadruplets(cf, quads, ds=None, y0=None, use_dty=None,
     if use_dty and not has_dty:
         raise ValueError('use_dty needs a dty column in cf')
     y0 = _resolve_y0(ds, y0)
-    scale = 1. / dty_unit       # detector positions in dty units
+    scale = 1. / _resolve_dty_unit(ds, dty_unit)   # detector positions in dty units
 
     comp = transform.Ctransform(pars.parameters)
     M = len(quads)
@@ -2455,7 +2488,7 @@ def locate_quadruplets(cf, quads, ds=None, y0=None, use_dty=None,
     for start in range(0, M, block_size):
         sl = slice(start, min(start + block_size, M))
         t[sl], resid[sl] = _fit_quadruplets(
-            cf, quads[sl], sc, fc, comp, pars.get('omegasign'), y0,
+            cf, quads[sl], sc, fc, comp, _omegasign(cf), y0,
             has_dty, use_dty, scale)
 
     _write_sxy(cf, quads.T, (t[:, 0], t[:, 1], t[:, 2], resid),
