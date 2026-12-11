@@ -60,6 +60,7 @@ Utilities and diagnostics
 - :doc:`import_test_data <nbgui/S3DXRD/import_test_data>` -- Import test data
 - :doc:`dsfix <nbgui/S3DXRD/dsfix>` -- Fix dataset paths
 - :doc:`fit_y0 <nbgui/S3DXRD/fit_y0>` -- Fit rotation axis offset y0
+- :doc:`fit_geometry_fpairs <nbgui/S3DXRD/fit_geometry_fpairs>` -- Fit the detector geometry and y0 with Friedel pairs
 - :doc:`incorporate_strains <nbgui/S3DXRD/incorporate_strains>` -- Recompute B-matrix / incorporate strains
 - :doc:`grain_strain_diagnostics <nbgui/S3DXRD/grain_strain_diagnostics>` -- Grain strain diagnostics
 - :doc:`select_for_index_unknown <nbgui/S3DXRD/select_for_index_unknown>` -- Select peaks to index unknown secondary phases
