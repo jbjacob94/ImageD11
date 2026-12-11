@@ -376,3 +376,23 @@ def test_update_geometry_fpairs(sim, folder, pair_type):
     assert np.isfinite(cf.sx[paired]).all() and np.isnan(cf.sx[~paired]).all()
     with pytest.raises(ValueError):
         fp.update_geometry_fpairs(cf, ds, pair_type='quadruplet')
+
+
+def test_chunks_keep_row_order(sim, folder):
+    # chunk pairing does not reorder cf, and the row orders of the chunks
+    # are computed once: omega -> eta -> omega gives the same omega pairs
+    cf = sim.copy()
+    uid = np.arange(cf.nrows)
+    cf.addcolumn(uid.copy(), 'uid')
+    fpi = _indexer(cf, make_dataset(folder))
+    res = []
+    for chunk_type in ('scans', 'eta_bins', 'scans'):
+        _quiet(fpi.match_friedel_pairs_by_chunks, chunk_type=chunk_type,
+               n_workers=1, doplot=False)
+        assert np.all(cf.uid == uid)
+        if chunk_type == 'scans':
+            res.append(cf.omega_pair_id.copy())
+    assert sorted(fpi.PeakSubsets._orders) == ['dty_omega', 'eta']
+    assert np.all(res[0] == res[1])
+    good, wrong = pair_quality(cf, 'eta')
+    assert wrong == 0 and good > 0

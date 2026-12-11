@@ -85,8 +85,12 @@ class PeakSubsets:
         - pairs of mirror omega-dty frames (omega-pairs)
         - pairs of mirror eta bins (eta, eta+180 deg) (eta-pairs)
         - pairs of mirror eta bins (eta, -eta) (horizontal pairs)
-    Columnfile is sorted, either in sinogram order (dty, omega) for omega-pairs or in eta order for eta-pairs 
-    and subset indices are stored in lookup tables (LUT) for fast selection. 
+    The columnfile is not reordered: the row order that groups the peaks by
+    bin, in sinogram order (dty, omega) for omega pairs or by eta bin for eta
+    and horizontal pairs, is computed once per order and kept (self._orders).
+    The lookup tables (LUT) hold slices of this row order, so switching
+    between pair types only rebuilds the LUTs. The cache is cleared when the
+    number of rows of the columnfile changes (see _cached_order).
     """
     def __init__(self, cf, ds, n_eta_bins=360, y0=None):
         self.columnfile = cf
@@ -103,7 +107,10 @@ class PeakSubsets:
         self.valid_frames_subsets = None
         self.valid_eta_bins_subsets = None
         self.valid_minus_eta_bins_subsets = None
-        
+        self.sortedby = None      # 'dty_omega' or 'eta': current LUTs
+        self._orders = {}         # sort name -> (row order, sorted bin keys)
+        self._orders_nrows = cf.nrows
+
         self._get_y0(y0)
         self._set_aliases()
         self._compute_subsets(n_eta_bins)
@@ -128,6 +135,31 @@ class PeakSubsets:
         for attr in list(self.__dict__.keys()):
             if attr.endswith('_LUT'):
                 setattr(self, attr, None)
+
+    def _cached_order(self, name, make_keys):
+        """
+        Row order of the columnfile that sorts it by the bin keys
+        make_keys() (int array), and the sorted keys. Computed once per name
+        and cached: the columnfile itself is never reordered. The cache is
+        cleared if the number of rows changed.
+        """
+        if self.columnfile.nrows != self._orders_nrows:
+            self._orders = {}
+            self._orders_nrows = self.columnfile.nrows
+        if name in self._orders:
+            logger.info("[%s] row order already computed, %d peaks", name,
+                        self.columnfile.nrows)
+        else:
+            logger.info("[%s] computing row order of %d peaks...", name,
+                        self.columnfile.nrows)
+            keys = make_keys()
+            order = np.argsort(keys, kind="stable")
+            self._orders[name] = (order, keys[order])
+        return self._orders[name]
+
+    def _row_indices(self, slc):
+        """ columnfile rows of a LUT slice (or of an array of positions) """
+        return self._orders[self.sortedby][0][slc]
 
     def _get_y0(self, y0):
         """
@@ -315,35 +347,29 @@ class PeakSubsets:
         self._reset_LUTs()
         BinEntry = namedtuple('BinEntry', ['slice', 'npeaks', 'sumI'])
 
-        # 1. Bin assignment
-        i_omega = np.clip(
-            np.searchsorted(obe, self.columnfile.omega, side="right") - 1,
-            0, len(oc) - 1).astype(np.int32)          # int32 saves memory vs int64
-        j_dty = np.clip(
-            np.searchsorted(ybe, self.columnfile.dty,  side="right") - 1,
-            0, len(yc) - 1).astype(np.int32)
+        # 1. Row order (dty bin, then omega bin), computed once
+        n_omega = len(oc)
 
-        # 2. Sort (skip if already done)
-        if self.columnfile.sortedby == "dty_omega":
-            logger.info("[sort_by_sinogram] already sorted, %d peaks", self.columnfile.nrows)
-            i_omega_s, j_dty_s = i_omega, j_dty
-        else:
-            logger.info("[sort_by_sinogram] sorting %d peaks...", self.columnfile.nrows)
+        def _keys():
+            i_omega = np.clip(
+                np.searchsorted(obe, self.columnfile.omega, side="right") - 1,
+                0, len(oc) - 1).astype(np.int64)
+            j_dty = np.clip(
+                np.searchsorted(ybe, self.columnfile.dty,  side="right") - 1,
+                0, len(yc) - 1).astype(np.int64)
+            # two indices in one int64 key -> single argsort pass
+            return j_dty * n_omega + i_omega
 
-            # Encode two int32 indices into one int64 key -> single argsort pass,
-            n_omega   = len(oc)
-            keys      = j_dty.astype(np.int64) * n_omega + i_omega  
-            order     = np.argsort(keys, kind="stable")               
+        order, keys_s = self._cached_order("dty_omega", _keys)
+        self.sortedby = "dty_omega"
+        i_omega_s = (keys_s % n_omega).astype(np.int32)
+        j_dty_s   = (keys_s // n_omega).astype(np.int32)
+        sumI_s    = self.columnfile.sum_intensity[order]
 
-            self.columnfile.reorder(order)
-            self.columnfile.sortedby = "dty_omega"
-            i_omega_s = i_omega[order]
-            j_dty_s   = j_dty[order]
-    
         # 3. Build frames_LUT
         first_idx_f, counts_f = _rle2(i_omega_s, j_dty_s)
         # Vectorised group sums -- single reduceat call, no Python loop over groups
-        group_sums_f = np.add.reduceat(self.columnfile.sum_intensity, first_idx_f)
+        group_sums_f = np.add.reduceat(sumI_s, first_idx_f)
 
         self.frames_LUT = {
             (int(i_omega_s[lo]), int(j_dty_s[lo])): BinEntry(
@@ -354,7 +380,7 @@ class PeakSubsets:
 
         # 4. Build scans_LUT
         first_idx_s, counts_s = _rle1(j_dty_s)
-        group_sums_s = np.add.reduceat(self.columnfile.sum_intensity, first_idx_s)
+        group_sums_s = np.add.reduceat(sumI_s, first_idx_s)
 
         self.scans_LUT = {
             int(j_dty_s[lo]): BinEntry(
@@ -386,30 +412,18 @@ class PeakSubsets:
         self._reset_LUTs()
         BinEntry = namedtuple('BinEntry', ['slice', 'npeaks', 'sumI'])  
 
-        # skip sorting if already done
-        if self.columnfile.sortedby == "eta":
-            logger.info("[sort_by_eta] peakfile already sorted - %d peaks",
-                        self.columnfile.nrows)
-            # 1. bin by eta
-            i_eta = np.clip(
-                    np.searchsorted(eb, self.columnfile.eta, side="right") - 1, 0, len(ec) - 1)
-            i_eta_s = i_eta
+        # 1. Row order by eta bin, computed once
+        def _keys():
+            return np.clip(np.searchsorted(eb, self.columnfile.eta,
+                                           side="right") - 1, 0, len(ec) - 1)
 
-        # 1. bin by eta and sort
-        else:
-            logger.info("[sort_by_eta] sorting columnfile in eta order  -  %d peaks to sort, may take some time... ",
-                        self.columnfile.nrows)
-        
-            i_eta = np.clip(
-                    np.searchsorted(eb, self.columnfile.eta, side="right") - 1, 0, len(ec) - 1)
-            order = np.argsort(i_eta)
-            self.columnfile.reorder(order)
-            self.columnfile.sortedby = "eta"
-            i_eta_s = i_eta[order]  # sorted array
+        order, i_eta_s = self._cached_order("eta", _keys)
+        self.sortedby = "eta"
+        sumI_s = self.columnfile.sum_intensity[order]
 
         # 2. Build eta_bins_LUT: Mapping (ei) -> BinEntry
         first_idx, counts = _rle1(i_eta_s)
-        group_sums = np.add.reduceat(self.columnfile.sum_intensity, first_idx)
+        group_sums = np.add.reduceat(sumI_s, first_idx)
 
         self.eta_bins_LUT = {
             int(i_eta_s[lo]): BinEntry(
@@ -436,7 +450,7 @@ class PeakSubsets:
 
         # which types of subsets: eta_bins / scans + frames. depends on sorting order
         cf = self.columnfile
-        subset_type_list = ['eta_bins', 'minus_eta_bins'] if cf.sortedby == 'eta' else ['scans', 'frames']
+        subset_type_list = ['eta_bins', 'minus_eta_bins'] if self.sortedby == 'eta' else ['scans', 'frames']
         
         for subset_type in subset_type_list:
             # Check if LUT is defined in PeakSubset
@@ -513,30 +527,31 @@ class PeakSubsets:
         if len(missing) > 0:
             return None, None
 
+        # rows of cf (the LUT slices index the cached row order)
+        idx1 = self._row_indices(slc_1)
+        idx2 = self._row_indices(slc_2)
+
         # central scan (dty = y0) is its own mirror: split it at omega = 180,
         # otherwise each pair is found twice (p->q and q->p) and both are
         # dropped as broken pairs when merging
         if subset_type == 'scans' and pair.yi_hi == pair.yi_lo:
-            idx = np.arange(*slc_1.indices(cf.nrows))
-            lo = cf.omega[idx] % 360 < 180
-            slc_1, slc_2 = idx[lo], idx[~lo]
+            lo = cf.omega[idx1] % 360 < 180
+            idx1, idx2 = idx1[lo], idx1[~lo]
 
         # retour output
         if return_as == 'idx':
-            idx1 = np.asarray(slc_1) if not isinstance(slc_1, slice) else np.arange(*slc_1.indices(cf.nrows))
-            idx2 = np.asarray(slc_2) if not isinstance(slc_2, slice) else np.arange(*slc_2.indices(cf.nrows))
             return idx1, idx2
         elif return_as == 'mask':
             m_1 = np.full(cf.nrows, False, dtype=bool)
             m_2 = m_1.copy()
-            m_1[slc_1] = True
-            m_2[slc_2] = True
+            m_1[idx1] = True
+            m_2[idx2] = True
             return m_1, m_2 
         else:
-            def _make_cf(slc):
+            def _make_cf(idx):
                 return columnfile.colfile_from_dict(
-                {t: cf.getcolumn(t)[slc] for t in cf.titles})
-            return _make_cf(slc_1), _make_cf(slc_2)
+                {t: cf.getcolumn(t)[idx] for t in cf.titles})
+            return _make_cf(idx1), _make_cf(idx2)
 
     def _extended_pair_selec(self, pair_id, subset_type='eta_bins'):
         """ window selection of peaks around central bin k: [k-1:k+1]."""
@@ -969,9 +984,8 @@ class FriedelPairIndexer:
         """
         self.logger.info('--- MATCH FRIEDEL PAIRS [%s pairs] ---', pair_type)
         
-        # -- 1. Initialization: sort and split
+        # -- 1. Initialization: split (cf is not reordered)
         self.reset_outputs()
-        self.cf.sortby('omega' if pair_type == 'omega' else 'eta')
         
         if pair_type in ('eta', 'horizontal'):
             idx1 = np.nonzero(self.cf.eta < 0)[0]
