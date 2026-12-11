@@ -759,6 +759,9 @@ class FriedelPairIndexer:
                   None (default): distance only. See match_pairs.
     assignment  : 'greedy' (default) | 'optimal' -- how candidates are
                   matched one-to-one, see match_pairs.
+    max_component_size : None | int -- with assignment='optimal', larger
+                  groups of connected candidates are matched with the greedy
+                  method (default 2000 peaks), see match_pairs.
     autoscale   : bool -- if True, a pilot search with the tolerances
                   estimates the dispersion of the g direction and norm of
                   true pairs, and the search space is scaled by 3 sigma on
@@ -780,7 +783,7 @@ class FriedelPairIndexer:
                  tol_gv=None, tol_eta=0.5, tol_logI=np.inf,
                  weights=None, n_steps=None, tol_ang_g=1.0, tol_dg_rel=0.01,
                  tol_omega=np.inf, k_neighbours=8, intensity_weight=None,
-                 assignment='greedy',
+                 assignment='greedy', max_component_size=2000,
                  autoscale=False):
 
         self.cf      = cf
@@ -793,6 +796,7 @@ class FriedelPairIndexer:
         self.k_neighbours = k_neighbours
         self.intensity_weight = intensity_weight
         self.assignment = assignment
+        self.max_component_size = max_component_size
         self.autoscale = autoscale
         self.scales    = None     # filled by estimate_search_scales() if autoscale
         self.PeakSubsets = None   # filled by set_peak_subsets()
@@ -1031,7 +1035,7 @@ class FriedelPairIndexer:
             worker_args.append((
                 pid, idx1, idx2, pair_type,
                 self._pairing_kwargs(n_threads=1, verbose=verbose,
-                                     t_max=timeout),
+                                     t_max=timeout, warn_saturated=False),
             ))
 
         self.logger.info('  %d chunks  |  %d worker(s)  |  %d cores available',
@@ -1061,6 +1065,14 @@ class FriedelPairIndexer:
         # Restore chunk order and store outputs
         raw_results.sort(key=lambda x: x[0])
         self.outputs = [out for _, out in raw_results]
+        # one k_neighbours warning for all chunks (workers do not log it)
+        n_sat = [o.get('n_saturated', 0) for o in self.outputs]
+        if sum(n_sat) > 0:
+            self.logger.warning(
+                '%d peaks in %d of %d chunks have %d or more candidates within '
+                'the tolerances: some pairs may be missed. Increase '
+                'k_neighbours or tighten the tolerances.', sum(n_sat),
+                sum(1 for n in n_sat if n > 0), len(n_sat), self.k_neighbours)
 
         # -- 4. Merge ---------------------------------------------------------
         self.logger.info('--- MERGING OUTPUTS ---')
@@ -1247,7 +1259,8 @@ class FriedelPairIndexer:
                          sig_dg, self.scales)
         return self.scales
 
-    def _pairing_kwargs(self, n_threads=1, verbose=False, t_max=120):
+    def _pairing_kwargs(self, n_threads=1, verbose=False, t_max=120,
+                        warn_saturated=True):
         """ keyword arguments of match_pairs from the indexer settings """
         return dict(tol_eta      = self.tol_eta,
                     tol_logI     = self.tol_logI,
@@ -1257,9 +1270,11 @@ class FriedelPairIndexer:
                     k_neighbours = self.k_neighbours,
                     intensity_weight  = self.intensity_weight,
                     assignment   = self.assignment,
+                    max_component_size = self.max_component_size,
                     scales       = self.scales,
                     n_threads    = n_threads,
                     t_max        = t_max,
+                    warn_saturated = warn_saturated,
                     verbose      = verbose)
 
     def run_pairing(self, idx1, idx2,
@@ -1631,19 +1646,26 @@ def _greedy_match(rows, cols, cost):
         rows, cols = rows[keep], cols[keep]
     return np.concatenate(out_r), np.concatenate(out_c)
 
-def _optimal_match(rows, cols, cost):
+def _optimal_match(rows, cols, cost, max_component_size=2000):
     """
     Optimal 1-to-1 matching on candidate edges (rows[i], cols[i], cost[i]).
     The candidate graph is split into connected components. A component with
     a single edge is accepted as is. For the others, linear_sum_assignment
     on the dense component matrix (missing edges: prohibitive cost) gives
     the largest number of pairs, then the lowest total cost.
-    Components are small (clusters of candidates), so the dense matrices are.
 
-    Returns rows, cols of the accepted edges.
+    The dense matrix of a component with n peaks takes ~ (n/2)^2 * 8 bytes
+    and linear_sum_assignment ~ n^3 time. Components are small for random
+    orientations, but on textured or mosaic samples candidates chain into
+    giant components (thousands to tens of thousands of peaks). Components
+    with more than max_component_size peaks (rows + columns) are therefore
+    matched with _greedy_match instead. None: no limit.
+
+    Returns rows, cols of the accepted edges, and the number of components
+    matched with the greedy fallback.
     """
     if len(rows) == 0:
-        return np.zeros(0, dtype=int), np.zeros(0, dtype=int)
+        return np.zeros(0, dtype=int), np.zeros(0, dtype=int), 0
     nr, nc = rows.max() + 1, cols.max() + 1
     graph = scipy.sparse.coo_matrix(
         (np.ones(len(rows)), (rows, nr + cols)), shape=(nr + nc, nr + nc))
@@ -1657,8 +1679,14 @@ def _optimal_match(rows, cols, cost):
     cm = comp[multi]
     bounds = np.r_[0, np.nonzero(np.diff(cm))[0] + 1, len(cm)]
     big = 1e3 * (np.abs(cost).max() + 1.) * (n_edges.max() + 1)
+    n_nodes = np.bincount(label)              # peaks (rows + columns) per component
+    fallback = []
     for a, b in zip(bounds[:-1], bounds[1:]):
         e = multi[a:b]
+        if max_component_size is not None and \
+                n_nodes[comp[e[0]]] > max_component_size:
+            fallback.append(e)
+            continue
         ur, ir = np.unique(rows[e], return_inverse=True)
         uc, ic = np.unique(cols[e], return_inverse=True)
         m = np.full((len(ur), len(uc)), big)
@@ -1667,7 +1695,13 @@ def _optimal_match(rows, cols, cost):
         ok = m[i, j] < big
         out_r.append(ur[i[ok]])
         out_c.append(uc[j[ok]])
-    return np.concatenate(out_r), np.concatenate(out_c)
+    if fallback:
+        # components are disjoint: one greedy call on all their edges
+        e = np.concatenate(fallback)
+        gr, gc = _greedy_match(rows[e], cols[e], cost[e])
+        out_r.append(gr)
+        out_c.append(gc)
+    return np.concatenate(out_r), np.concatenate(out_c), len(fallback)
 
 def match_pairs(cf, idx1, idx2,
                 pair_type='omega',
@@ -1679,10 +1713,12 @@ def match_pairs(cf, idx1, idx2,
                 k_neighbours=8,
                 intensity_weight=None,
                 assignment='greedy',
+                max_component_size=2000,
                 scales=None,
                 n_threads=1,
                 block_size=500000,
                 t_max=120,
+                warn_saturated=True,
                 verbose=True):
     """
     Find Friedel pairs between two subsets of cf defined by idx1, idx2.
@@ -1739,6 +1775,12 @@ def match_pairs(cf, idx1, idx2,
                   (scipy.optimize.linear_sum_assignment, _optimal_match).
                   Finds a few more pairs; with intensity_weight it also
                   resolves clusters better. About 40 % slower.
+    max_component_size : None | int -- with assignment='optimal', groups of
+                  connected candidates with more peaks than this are matched
+                  with the greedy method (dense matrix memory ~ n^2, time
+                  ~ n^3). Default 2000 (~ 10 MB, a few seconds per group).
+                  Large groups occur on textured or mosaic samples, and grow
+                  with k_neighbours and loose tolerances. None: no limit.
     scales      : None | dict {'ang_g': deg, 'dg_rel': rel} -- search-space
                   scales for the g direction and norm (see _search_space).
                   None (default): the tolerances. They only change how
@@ -1753,6 +1795,9 @@ def match_pairs(cf, idx1, idx2,
                   the blocks not searched stay unpaired). The step in progress
                   is not interrupted, so a block (about 2-5 s per million
                   peaks) can run past the limit. Default 120 s; None: no limit.
+    warn_saturated : bool -- log the k_neighbours warning (see above). The
+                  count is always returned as 'n_saturated', so that chunk mode
+                  can log one warning for all chunks.
     verbose     : bool
 
     result dict: keys 'idx', 'pair_id', 'd_gv', 'dist'
@@ -1779,7 +1824,8 @@ def match_pairs(cf, idx1, idx2,
     empty = {'idx'    : np.array([], dtype=int),
              'pair_id': np.array([], dtype=int),
              'd_gv'   : np.array([], dtype=float),
-             'dist'   : np.array([], dtype=float)}
+             'dist'   : np.array([], dtype=float),
+             'n_saturated': 0}
     if n_total == 0:
         _print('  WARNING: empty subset -- returning empty output.')
         return empty
@@ -1849,7 +1895,7 @@ def match_pairs(cf, idx1, idx2,
             d = d[found]
             ok = _passes(r, c)
             R.append(r[ok]); C.append(c[ok]); D.append(d[ok])
-    if n_saturated > 0:
+    if n_saturated > 0 and warn_saturated:
         logger.warning('%d peaks have %d or more candidates within the '
                        'tolerances: some pairs may be missed. Increase '
                        'k_neighbours or tighten the tolerances.',
@@ -1867,7 +1913,11 @@ def match_pairs(cf, idx1, idx2,
                       np.log(np.maximum(cf.sum_intensity[idx2[c]], 1e-10)))
         cost = d + float(intensity_weight) * dlnI
     if assignment == 'optimal':
-        r1, c1 = _optimal_match(r, c, cost)
+        r1, c1, n_fallback = _optimal_match(r, c, cost, max_component_size)
+        if n_fallback:
+            logger.info('%d candidate group(s) larger than max_component_size=%s '
+                        'peaks matched with the greedy method', n_fallback,
+                        max_component_size)
     else:
         r1, c1 = _greedy_match(r, c, cost)
     _print('  step 1-2 : {} pairs from {} candidates'.format(len(r1), len(r)))
@@ -1879,6 +1929,7 @@ def match_pairs(cf, idx1, idx2,
         n_pairs, n_total, _perf_counter() - t_start))
     if n_pairs < 1:
         _print('  WARNING: No pairs found -- returning empty output.')
+        empty['n_saturated'] = n_saturated
         return empty
 
     idx1_paired = idx1[rows]
@@ -1900,7 +1951,8 @@ def match_pairs(cf, idx1, idx2,
     return {'idx'    : idx_out,
             'pair_id': pid_out,
             'd_gv'   : dgv_out,
-            'dist'   : dist_out}
+            'dist'   : dist_out,
+            'n_saturated': n_saturated}
 
 
 def _worker_match_pairs(args):

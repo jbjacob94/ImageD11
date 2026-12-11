@@ -36,6 +36,8 @@ Pairing options JSON keys (all optional -- defaults shown):
                                         distance + w |ln(I1/I2)|, distance in
                                         tolerance units; keep w <= 1)
     assignment         : "greedy"      ("greedy" | "optimal")
+    max_component_size : 2000          (optimal: larger candidate groups are
+                                        matched greedily; null: no limit)
     timeout            : 120           (s, time limit per chunk; null: none)
     # slurm / cluster options
     slurm_partition    : "nice"
@@ -96,6 +98,7 @@ class Options:
         self.k_neighbours        = 8
         self.intensity_weight    = None
         self.assignment          = 'greedy'
+        self.max_component_size  = 2000
         self.timeout             = 120     # None -> no time limit
         # -- slurm / cluster -------------------------------------------
         self.slurm_partition     = 'nice'
@@ -502,6 +505,7 @@ def match_friedel_pairs_pipeline(dsfile,
             k_neighbours = getattr(opts, 'k_neighbours', 8),
             intensity_weight = getattr(opts, 'intensity_weight', None),
             assignment = getattr(opts, 'assignment', 'greedy'),
+            max_component_size = getattr(opts, 'max_component_size', 2000),
             tol_ang_g  = opts.tol_ang_g,
             tol_dg_rel = opts.tol_dg_rel)
  
