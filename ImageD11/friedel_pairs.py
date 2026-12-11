@@ -833,8 +833,6 @@ class FriedelPairIndexer:
                   is scaled by the tolerances (see _search_space).
     n_steps     : ignored, kept for backward compatibility (one-pass search,
                   see match_pairs)
-    tol_omega   : float -- deviation from the expected omega of the mate
-                  (degrees, see _pair_angle_distance). np.inf to ignore.
     k_neighbours: int -- max number of candidates per peak (see match_pairs)
     intensity_weight : None | float -- weight of the intensity mismatch in
                   the matching cost: cost = distance + intensity_weight *
@@ -867,7 +865,7 @@ class FriedelPairIndexer:
     def __init__(self, cf, ds,
                  tol_gv=None, tol_eta=0.5, tol_logI=np.inf,
                  weights=None, n_steps=None, tol_ang_g=1.0, tol_dg_rel=0.01,
-                 tol_omega=np.inf, k_neighbours=8, intensity_weight=None,
+                 k_neighbours=8, intensity_weight=None,
                  assignment='greedy', max_component_size=2000,
                  autoscale=False):
 
@@ -877,7 +875,6 @@ class FriedelPairIndexer:
         self.tol_logI = tol_logI
         self.tol_ang_g = tol_ang_g
         self.tol_dg_rel = tol_dg_rel
-        self.tol_omega = tol_omega
         self.k_neighbours = k_neighbours
         self.intensity_weight = intensity_weight
         self.assignment = assignment
@@ -900,14 +897,13 @@ class FriedelPairIndexer:
             'FriedelPairIndexer('
             'cf: {cf_rows} peaks, '
             'tol_ang_g={tol_ang_g}, tol_dg_rel={tol_dg_rel}, '
-            'tol_eta={tol_eta}, tol_omega={tol_omega}, tol_logI={tol_logI}, '
+            'tol_eta={tol_eta}, tol_logI={tol_logI}, '
             'k_neighbours={k}, intensity_weight={tie}, assignment={asg}, '
             'outputs={n_out} chunk(s))'.format(
                 cf_rows=self.cf.nrows if self.cf is not None else None,
                 tol_ang_g=self.tol_ang_g,
                 tol_dg_rel=self.tol_dg_rel,
                 tol_eta=self.tol_eta,
-                tol_omega=self.tol_omega,
                 tol_logI=self.tol_logI,
                 k=self.k_neighbours,
                 tie=self.intensity_weight,
@@ -1359,7 +1355,6 @@ class FriedelPairIndexer:
                     tol_logI     = self.tol_logI,
                     tol_ang_g    = self.tol_ang_g,
                     tol_dg_rel   = self.tol_dg_rel,
-                    tol_omega    = self.tol_omega,
                     k_neighbours = self.k_neighbours,
                     intensity_weight  = self.intensity_weight,
                     assignment   = self.assignment,
@@ -1631,21 +1626,19 @@ def _gvec_angle_and_dnorm(cf, idx1, idx2, pair_type='omega'):
     return angle, d_rel
 
 def _filter_pairs_physical(cf, idx1, idx2, pair_type, tol_eta=1.0,
-                           tol_logI=np.inf, tol_omega=np.inf):
+                           tol_logI=np.inf):
     """
     Filter candidate pairs using the tolerances that the search space does
-    not test exactly: eta (the search space only keeps the sign of eta),
-    omega (deviation from the expected omega of the mate, see
-    _pair_angle_distance) and log10(intensity). The g-vector angle and norm
-    tolerances are tested exactly in the search space (see _space_box_mask).
+    not test exactly: eta (the search space only keeps the sign of eta) and
+    log10(intensity). The g-vector angle and norm tolerances are tested
+    exactly in the search space (see _space_box_mask). There is no omega
+    tolerance: g is computed with omega, so the g-vector angle tolerance
+    already constrains omega, with the right conditioning (see
+    _pair_angle_distance for the omega distance of matched pairs).
     Return bool mask on idx1, idx2 for pairs that pass all tolerances.
     """
     _, d_eta, d_logI = _physical_pair_distance(cf, idx1, idx2, pair_type)
-    mask = (d_eta < tol_eta) & (d_logI < tol_logI)
-    if np.isfinite(tol_omega):
-        _, d_omega = _pair_angle_distance(cf, idx1, idx2, pair_type)
-        mask &= d_omega < tol_omega
-    return mask
+    return (d_eta < tol_eta) & (d_logI < tol_logI)
 
 def _space_box_mask(space1, space2, box_ang=1., box_dg=1.):
     """
@@ -1804,7 +1797,6 @@ def match_pairs(cf, idx1, idx2,
                 tol_logI=np.inf,
                 tol_ang_g=1.0,
                 tol_dg_rel=0.01,
-                tol_omega=np.inf,
                 k_neighbours=8,
                 intensity_weight=None,
                 assignment='greedy',
@@ -1841,8 +1833,6 @@ def match_pairs(cf, idx1, idx2,
     tol_logI    : float -- log10(intensity) tolerance (np.inf to ignore)
     tol_ang_g   : float -- angle between g1 and the expected mate direction (degrees)
     tol_dg_rel  : float -- relative difference of g-vector norms (see FriedelPairIndexer)
-    tol_omega   : float -- deviation from the expected omega of the mate
-                  (degrees, see _pair_angle_distance). np.inf to ignore.
     k_neighbours: int -- max number of candidates per peak. It only caps
                   memory (N * k candidates); it must exceed the number of
                   candidates within the tolerances (clusters of near-identical
@@ -1913,8 +1903,8 @@ def match_pairs(cf, idx1, idx2,
     n_total  = min(len(idx1), len(idx2))
     _print('\n{}\n  FRIEDEL PAIR SEARCH  [{}]\n{}'.format('-' * 50, pair_type, '-' * 50))
     _print('  Subsets    : {} + {} peaks'.format(len(idx1), len(idx2)))
-    _print('  Tolerances : angle={} deg  dg_rel={}  eta={} deg  omega={} deg  logI={}'.format(
-            tol_ang_g, tol_dg_rel, tol_eta, tol_omega, tol_logI))
+    _print('  Tolerances : angle={} deg  dg_rel={}  eta={} deg  logI={}'.format(
+            tol_ang_g, tol_dg_rel, tol_eta, tol_logI))
 
     empty = {'idx'    : np.array([], dtype=int),
              'pair_id': np.array([], dtype=int),
@@ -1932,7 +1922,7 @@ def match_pairs(cf, idx1, idx2,
     def _passes(r, c):
         ok = _space_box_mask(space1[r], space2[c], box_ang, box_dg)
         ok[ok] = _filter_pairs_physical(cf, idx1[r[ok]], idx2[c[ok]], pair_type,
-                                        tol_eta, tol_logI, tol_omega)
+                                        tol_eta, tol_logI)
         ok[ok] = ~_wrong_omegas(cf, idx1[r[ok]], idx2[c[ok]])
         return ok
 
@@ -2186,12 +2176,20 @@ def _pair_angle_distance(cf, idx1, idx2, pair_type='omega'):
     d_tth   = |tth1 - tth2|
     d_omega = |omega2 - omega1 - expected|, wrapped to [0, 180], with
         omega pairs      : expected = 180
-        eta pairs        : expected = s * sign(eta1) * D
-        horizontal pairs : expected = 180 + s * sign(eta1) * D
-    where D = 2 arcsin( sin(theta) / sqrt(1 - cos^2(theta) cos^2(eta1)) ),
-    theta, eta1 are taken from the peak idx1 and s is the omegasign parameter
-    of cf (1 if missing). The relation holds for wedge = chi = 0; with a
-    wedge or chi it is an approximation.
+        eta pairs        : expected = s * sign(eta_m) * D
+        horizontal pairs : expected = 180 + s * sign(eta_m) * D
+    where D = 2 arcsin( sin(theta_m) / sqrt(1 - cos^2(theta_m) cos^2(eta_m)) )
+    and s is the omegasign parameter of cf (1 if missing). theta_m and eta_m
+    are averaged over the two peaks (eta of peak 2 mapped back to peak 1:
+    eta2 - 180 for eta pairs, -eta2 for horizontal pairs), so d_omega does
+    not depend on the order of the two peaks. The relation holds for
+    wedge = chi = 0; with a wedge or chi it is an approximation.
+
+    For eta and horizontal pairs the expected omega is poorly conditioned
+    near eta = 0 / +-180 (top and bottom of the detector, g nearly parallel
+    to the rotation axis): dD/deta ~ 2 cot(theta) there, so a small eta
+    error gives a large d_omega for a true pair. Omega pairs are not
+    affected (expected = 180).
 
     For 2D peaks off the rotation axis, two-theta differs between the two
     peaks of a pair (parallax, see locate_pairs_parallax), so d_tth is not zero
@@ -2210,11 +2208,18 @@ def _pair_angle_distance(cf, idx1, idx2, pair_type='omega'):
             s = float(cf.parameters.get('omegasign'))
         except (AttributeError, KeyError, TypeError, ValueError):
             s = 1.
-        th  = np.radians(cf.tth[idx1] / 2.)
-        ceta = np.cos(np.radians(cf.eta[idx1]))
-        D = 2 * np.degrees(np.arcsin(
-            np.sin(th) / np.sqrt(1. - (np.cos(th) * ceta)**2)))
-        expected = s * np.sign(cf.eta[idx1]) * D
+        eta1 = cf.eta[idx1]
+        if pair_type == 'horizontal':
+            eta2 = -cf.eta[idx2]
+        else:
+            eta2 = cf.eta[idx2] - 180.
+        # circular mean of eta1 and the mapped eta2
+        eta_m = eta1 + 0.5 * _wrap_eta(eta2 - eta1)
+        th  = np.radians((cf.tth[idx1] + cf.tth[idx2]) / 4.)
+        ceta = np.cos(np.radians(eta_m))
+        D = 2 * np.degrees(np.arcsin(np.minimum(
+            np.sin(th) / np.sqrt(1. - (np.cos(th) * ceta)**2), 1.)))
+        expected = s * np.sign(_wrap_eta(eta_m)) * D
         if pair_type == 'horizontal':
             expected = expected + 180.
     d_omega = np.abs(_wrap_eta(domega - expected))
@@ -2234,6 +2239,8 @@ def get_pair_distances(cf, pair_type='omega'):
         'd_eta'      : deviation from the expected eta of the mate  (degrees)
         'd_tth'      : |tth1 - tth2|  (degrees)
         'd_omega'    : deviation from the expected omega of the mate  (degrees),
+                       independent of the peak order; for eta and horizontal
+                       pairs it is poorly conditioned near eta = 0 / +-180,
                        see _pair_angle_distance
         'd_log_ints' : |log10(I1) - log10(I2)|
     (idx1, idx2) : index positions of pairs in cf
@@ -2293,6 +2300,14 @@ def plot_pair_distances(cf, pair_type='omega', bins=50, log_scale=False, **kwarg
         ax.spines[['top', 'right']].set_visible(False)
         if log_scale:
             ax.set_yscale('log')
+
+    if pair_type in ('eta', 'horizontal'):
+        # expected omega poorly defined near eta = 0 / +-180, see
+        # _pair_angle_distance
+        axes.flat[4].text(0.97, 0.6, 'ill-conditioned for\neta/horizontal pairs\n'
+                          '(near eta = 0 / 180 deg)',
+                          transform=axes.flat[4].transAxes, ha='right',
+                          va='top', fontsize=9, color='firebrick')
 
     plt.tight_layout()
     return fig, axes
