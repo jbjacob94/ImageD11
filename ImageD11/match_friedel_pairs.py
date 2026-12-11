@@ -22,8 +22,6 @@ Pairing options JSON keys (all optional -- defaults shown):
     tol_dg_rel         : 0.01          (relative |g| difference, ~ 2 dx_max / L)
     tol_eta            : 0.2
     tol_logI           : null          (null -> np.inf)
-    tol_omega          : null          (deg, deviation from the expected omega
-                                        of the mate; null -> np.inf)
     # pairing strategy
     pair_type          : "all"         ("omega" | "eta" | "horizontal" | "all"
                                         or a list, e.g. ["omega"])
@@ -88,7 +86,6 @@ class Options:
         self.tol_dg_rel          = 0.01
         self.tol_eta             = 0.2
         self.tol_logI            = None    # None -> np.inf at runtime
-        self.tol_omega           = None    # None -> np.inf at runtime
         # -- pairing strategy ------------------------------------------
         self.pair_type           = 'all'   # 'omega' | 'eta' | 'horizontal' | 'all' | list
         self.n_eta_bins          = 360
@@ -113,11 +110,6 @@ class Options:
         """Return np.inf when tol_logI is None (JSON cannot store inf)."""
         return np.inf if self.tol_logI is None else float(self.tol_logI)
 
-    @property
-    def tol_omega_value(self):
-        """Return np.inf when tol_omega is None (JSON cannot store inf)."""
-        tol = getattr(self, 'tol_omega', None)
-        return np.inf if tol is None else float(tol)
  
     def to_dict(self):
         return {k: v for k, v in self.__dict__.items()}
@@ -500,7 +492,6 @@ def match_friedel_pairs_pipeline(dsfile,
             cf, ds,
             tol_eta  = opts.tol_eta,
             tol_logI = opts.tol_logI_value,
-            tol_omega = opts.tol_omega_value,
             k_neighbours = getattr(opts, 'k_neighbours', 8),
             intensity_weight = getattr(opts, 'intensity_weight', None),
             assignment = getattr(opts, 'assignment', 'greedy'),
