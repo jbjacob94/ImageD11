@@ -322,8 +322,13 @@ def test_optimal_match():
     d = np.array([1.0, 1.1, 1.05, 0.3])
     rows, cols = fp._greedy_match(r, c, d)
     assert sorted(zip(rows.tolist(), cols.tolist())) == [(0, 0), (2, 2)]
-    rows, cols = fp._optimal_match(r, c, d)
+    rows, cols, n_fallback = fp._optimal_match(r, c, d)
     assert sorted(zip(rows.tolist(), cols.tolist())) == [(0, 1), (1, 0), (2, 2)]
+    assert n_fallback == 0
+    # the 4-peak group exceeds max_component_size=3: greedy fallback
+    rows, cols, n_fallback = fp._optimal_match(r, c, d, max_component_size=3)
+    assert sorted(zip(rows.tolist(), cols.tolist())) == [(0, 0), (2, 2)]
+    assert n_fallback == 1
 @pytest.mark.parametrize('use_dty', [True, False])
 def test_locate_quadruplets(sim, folder, use_dty):
     # use_dty=False: rays only, as for box beam
@@ -359,7 +364,9 @@ def test_update_geometry_fpairs(sim, folder, pair_type):
     paired = cf.getcolumn(pair_type + '_pair_id') >= 0
     ds_true = np.sqrt(cf.h ** 2 + cf.k ** 2 + cf.l ** 2) / 4.05
     raw = np.abs(cf.ds - ds_true) / ds_true
-    assert cf.updateGeometry_fpairs(ds=ds, dty_unit=1.) == pair_type
+    used, resid = cf.updateGeometry_fpairs(ds=ds, dty_unit=1.)
+    assert used == pair_type
+    assert np.isfinite(resid[paired]).all() and np.isnan(resid[~paired]).all()
     new = np.abs(cf.ds - ds_true) / ds_true
     print(pair_type, 'median |dd/d|', np.median(raw[paired]),
           '->', np.median(new[paired]))

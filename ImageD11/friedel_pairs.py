@@ -759,6 +759,9 @@ class FriedelPairIndexer:
                   None (default): distance only. See match_pairs.
     assignment  : 'greedy' (default) | 'optimal' -- how candidates are
                   matched one-to-one, see match_pairs.
+    max_component_size : None | int -- with assignment='optimal', larger
+                  groups of connected candidates are matched with the greedy
+                  method (default 2000 peaks), see match_pairs.
     autoscale   : bool -- if True, a pilot search with the tolerances
                   estimates the dispersion of the g direction and norm of
                   true pairs, and the search space is scaled by 3 sigma on
@@ -780,7 +783,7 @@ class FriedelPairIndexer:
                  tol_gv=None, tol_eta=0.5, tol_logI=np.inf,
                  weights=None, n_steps=None, tol_ang_g=1.0, tol_dg_rel=0.01,
                  tol_omega=np.inf, k_neighbours=8, intensity_weight=None,
-                 assignment='greedy',
+                 assignment='greedy', max_component_size=2000,
                  autoscale=False):
 
         self.cf      = cf
@@ -793,6 +796,7 @@ class FriedelPairIndexer:
         self.k_neighbours = k_neighbours
         self.intensity_weight = intensity_weight
         self.assignment = assignment
+        self.max_component_size = max_component_size
         self.autoscale = autoscale
         self.scales    = None     # filled by estimate_search_scales() if autoscale
         self.PeakSubsets = None   # filled by set_peak_subsets()
@@ -1027,7 +1031,7 @@ class FriedelPairIndexer:
             worker_args.append((
                 pid, idx1, idx2, pair_type,
                 self._pairing_kwargs(n_threads=1, verbose=verbose,
-                                     t_max=timeout),
+                                     t_max=timeout, warn_saturated=False),
             ))
 
         self.logger.info('  %d chunks  |  %d worker(s)  |  %d cores available',
@@ -1057,6 +1061,14 @@ class FriedelPairIndexer:
         # Restore chunk order and store outputs
         raw_results.sort(key=lambda x: x[0])
         self.outputs = [out for _, out in raw_results]
+        # one k_neighbours warning for all chunks (workers do not log it)
+        n_sat = [o.get('n_saturated', 0) for o in self.outputs]
+        if sum(n_sat) > 0:
+            self.logger.warning(
+                '%d peaks in %d of %d chunks have %d or more candidates within '
+                'the tolerances: some pairs may be missed. Increase '
+                'k_neighbours or tighten the tolerances.', sum(n_sat),
+                sum(1 for n in n_sat if n > 0), len(n_sat), self.k_neighbours)
 
         # -- 4. Merge ---------------------------------------------------------
         self.logger.info('--- MERGING OUTPUTS ---')
@@ -1255,7 +1267,8 @@ class FriedelPairIndexer:
                          sig_dg, self.scales)
         return self.scales
 
-    def _pairing_kwargs(self, n_threads=1, verbose=False, t_max=120):
+    def _pairing_kwargs(self, n_threads=1, verbose=False, t_max=120,
+                        warn_saturated=True):
         """ keyword arguments of match_pairs from the indexer settings """
         return dict(tol_eta      = self.tol_eta,
                     tol_logI     = self.tol_logI,
@@ -1265,9 +1278,11 @@ class FriedelPairIndexer:
                     k_neighbours = self.k_neighbours,
                     intensity_weight  = self.intensity_weight,
                     assignment   = self.assignment,
+                    max_component_size = self.max_component_size,
                     scales       = self.scales,
                     n_threads    = n_threads,
                     t_max        = t_max,
+                    warn_saturated = warn_saturated,
                     verbose      = verbose)
 
     def run_pairing(self, idx1, idx2,
@@ -1639,19 +1654,26 @@ def _greedy_match(rows, cols, cost):
         rows, cols = rows[keep], cols[keep]
     return np.concatenate(out_r), np.concatenate(out_c)
 
-def _optimal_match(rows, cols, cost):
+def _optimal_match(rows, cols, cost, max_component_size=2000):
     """
     Optimal 1-to-1 matching on candidate edges (rows[i], cols[i], cost[i]).
     The candidate graph is split into connected components. A component with
     a single edge is accepted as is. For the others, linear_sum_assignment
     on the dense component matrix (missing edges: prohibitive cost) gives
     the largest number of pairs, then the lowest total cost.
-    Components are small (clusters of candidates), so the dense matrices are.
 
-    Returns rows, cols of the accepted edges.
+    The dense matrix of a component with n peaks takes ~ (n/2)^2 * 8 bytes
+    and linear_sum_assignment ~ n^3 time. Components are small for random
+    orientations, but on textured or mosaic samples candidates chain into
+    giant components (thousands to tens of thousands of peaks). Components
+    with more than max_component_size peaks (rows + columns) are therefore
+    matched with _greedy_match instead. None: no limit.
+
+    Returns rows, cols of the accepted edges, and the number of components
+    matched with the greedy fallback.
     """
     if len(rows) == 0:
-        return np.zeros(0, dtype=int), np.zeros(0, dtype=int)
+        return np.zeros(0, dtype=int), np.zeros(0, dtype=int), 0
     nr, nc = rows.max() + 1, cols.max() + 1
     graph = scipy.sparse.coo_matrix(
         (np.ones(len(rows)), (rows, nr + cols)), shape=(nr + nc, nr + nc))
@@ -1665,8 +1687,14 @@ def _optimal_match(rows, cols, cost):
     cm = comp[multi]
     bounds = np.r_[0, np.nonzero(np.diff(cm))[0] + 1, len(cm)]
     big = 1e3 * (np.abs(cost).max() + 1.) * (n_edges.max() + 1)
+    n_nodes = np.bincount(label)              # peaks (rows + columns) per component
+    fallback = []
     for a, b in zip(bounds[:-1], bounds[1:]):
         e = multi[a:b]
+        if max_component_size is not None and \
+                n_nodes[comp[e[0]]] > max_component_size:
+            fallback.append(e)
+            continue
         ur, ir = np.unique(rows[e], return_inverse=True)
         uc, ic = np.unique(cols[e], return_inverse=True)
         m = np.full((len(ur), len(uc)), big)
@@ -1675,7 +1703,13 @@ def _optimal_match(rows, cols, cost):
         ok = m[i, j] < big
         out_r.append(ur[i[ok]])
         out_c.append(uc[j[ok]])
-    return np.concatenate(out_r), np.concatenate(out_c)
+    if fallback:
+        # components are disjoint: one greedy call on all their edges
+        e = np.concatenate(fallback)
+        gr, gc = _greedy_match(rows[e], cols[e], cost[e])
+        out_r.append(gr)
+        out_c.append(gc)
+    return np.concatenate(out_r), np.concatenate(out_c), len(fallback)
 
 def match_pairs(cf, idx1, idx2,
                 pair_type='omega',
@@ -1687,10 +1721,12 @@ def match_pairs(cf, idx1, idx2,
                 k_neighbours=8,
                 intensity_weight=None,
                 assignment='greedy',
+                max_component_size=2000,
                 scales=None,
                 n_threads=1,
                 block_size=500000,
                 t_max=120,
+                warn_saturated=True,
                 verbose=True):
     """
     Find Friedel pairs between two subsets of cf defined by idx1, idx2.
@@ -1747,6 +1783,12 @@ def match_pairs(cf, idx1, idx2,
                   (scipy.optimize.linear_sum_assignment, _optimal_match).
                   Finds a few more pairs; with intensity_weight it also
                   resolves clusters better. About 40 % slower.
+    max_component_size : None | int -- with assignment='optimal', groups of
+                  connected candidates with more peaks than this are matched
+                  with the greedy method (dense matrix memory ~ n^2, time
+                  ~ n^3). Default 2000 (~ 10 MB, a few seconds per group).
+                  Large groups occur on textured or mosaic samples, and grow
+                  with k_neighbours and loose tolerances. None: no limit.
     scales      : None | dict {'ang_g': deg, 'dg_rel': rel} -- search-space
                   scales for the g direction and norm (see _search_space).
                   None (default): the tolerances. They only change how
@@ -1761,6 +1803,9 @@ def match_pairs(cf, idx1, idx2,
                   the blocks not searched stay unpaired). The step in progress
                   is not interrupted, so a block (about 2-5 s per million
                   peaks) can run past the limit. Default 120 s; None: no limit.
+    warn_saturated : bool -- log the k_neighbours warning (see above). The
+                  count is always returned as 'n_saturated', so that chunk mode
+                  can log one warning for all chunks.
     verbose     : bool
 
     result dict: keys 'idx', 'pair_id', 'd_gv', 'dist'
@@ -1787,7 +1832,8 @@ def match_pairs(cf, idx1, idx2,
     empty = {'idx'    : np.array([], dtype=int),
              'pair_id': np.array([], dtype=int),
              'd_gv'   : np.array([], dtype=float),
-             'dist'   : np.array([], dtype=float)}
+             'dist'   : np.array([], dtype=float),
+             'n_saturated': 0}
     if n_total == 0:
         _print('  WARNING: empty subset -- returning empty output.')
         return empty
@@ -1857,7 +1903,7 @@ def match_pairs(cf, idx1, idx2,
             d = d[found]
             ok = _passes(r, c)
             R.append(r[ok]); C.append(c[ok]); D.append(d[ok])
-    if n_saturated > 0:
+    if n_saturated > 0 and warn_saturated:
         logger.warning('%d peaks have %d or more candidates within the '
                        'tolerances: some pairs may be missed. Increase '
                        'k_neighbours or tighten the tolerances.',
@@ -1875,7 +1921,11 @@ def match_pairs(cf, idx1, idx2,
                       np.log(np.maximum(cf.sum_intensity[idx2[c]], 1e-10)))
         cost = d + float(intensity_weight) * dlnI
     if assignment == 'optimal':
-        r1, c1 = _optimal_match(r, c, cost)
+        r1, c1, n_fallback = _optimal_match(r, c, cost, max_component_size)
+        if n_fallback:
+            logger.info('%d candidate group(s) larger than max_component_size=%s '
+                        'peaks matched with the greedy method', n_fallback,
+                        max_component_size)
     else:
         r1, c1 = _greedy_match(r, c, cost)
     _print('  step 1-2 : {} pairs from {} candidates'.format(len(r1), len(r)))
@@ -1887,6 +1937,7 @@ def match_pairs(cf, idx1, idx2,
         n_pairs, n_total, _perf_counter() - t_start))
     if n_pairs < 1:
         _print('  WARNING: No pairs found -- returning empty output.')
+        empty['n_saturated'] = n_saturated
         return empty
 
     idx1_paired = idx1[rows]
@@ -1908,7 +1959,8 @@ def match_pairs(cf, idx1, idx2,
     return {'idx'    : idx_out,
             'pair_id': pid_out,
             'd_gv'   : dgv_out,
-            'dist'   : dist_out}
+            'dist'   : dist_out,
+            'n_saturated': n_saturated}
 
 
 def _worker_match_pairs(args):
@@ -2011,20 +2063,34 @@ def _greedy_disjoint(quads, nrows):
 #  Other tools to work with Friedel pairs
 # ---------------------------------------------
 def get_pairs(cf, pair_type='omega'):
-    """ returns (idx1, idx2) : index positions of pairs in cf """
+    """
+    returns (idx1, idx2) : index positions of pairs in cf
+
+    Pair ids seen once or more than twice (cf filtered, merged or edited
+    after pairing) are dropped from the selection, with a warning: cf is
+    not changed. Without this, one bad id would shift every following pair
+    onto the wrong partner.
+    """
     pair_id_name = pair_type + '_pair_id'
-    pair_id_col = cf.getcolumn(pair_id_name)        
+    pair_id_col = cf.getcolumn(pair_id_name)
     paired = np.flatnonzero(pair_id_col > -1)
-    if cf.sortedby == pair_id_name:
-        idx1  = paired[::2]
-        idx2  = paired[1::2]
-    else:
-    # sort so that pair_ids run [0,0,1,1,2,2,...] 
-        order = np.argsort(pair_id_col[paired], kind='stable')
-        idx1  = paired[order][::2]
-        idx2  = paired[order][1::2]
-    return idx1, idx2
-    
+    ids = pair_id_col[paired].astype(np.int64)
+    # sort so that pair_ids run [0,0,1,1,2,2,...]. cf.sortedby is only a
+    # hint (reorder does not reset it): check before trusting it
+    if not (cf.sortedby == pair_id_name and np.all(ids[1:] >= ids[:-1])):
+        order = np.argsort(ids, kind='stable')
+        paired = paired[order]
+        ids = ids[order]
+    if len(ids):
+        counts = np.bincount(ids)[ids]
+        bad = counts != 2
+        if bad.any():
+            logger.warning('get_pairs: %d %s pair ids are not on exactly two '
+                           'peaks (%d peaks): left out of the pairs',
+                           len(np.unique(ids[bad])), pair_type, bad.sum())
+            paired = paired[~bad]
+    return paired[::2], paired[1::2]
+
 
 def _pair_angle_distance(cf, idx1, idx2, pair_type='omega'):
     """
@@ -2184,6 +2250,33 @@ def guess_dty_unit_from_ds(ds, default=1.):
     return default
 
 
+def _omegasign(cf):
+    """ omegasign from cf.parameters (1 when there are no parameters) """
+    pars = getattr(cf, 'parameters', None)
+    if pars is None:
+        return 1.
+    s = pars.get('omegasign')
+    return 1. if s is None else float(s)
+
+
+def _omega_rad(cf, idx=slice(None)):
+    """
+    Rotation angle omega * omegasign in radians: the same omega convention
+    in all the locate functions and in update_geometry_fpairs (as
+    transform.compute_geometry).
+    """
+    return np.radians(cf.omega[idx] * _omegasign(cf))
+
+
+def _resolve_dty_unit(ds, dty_unit):
+    """ dty_unit priority: argument, then guessed from ds, then 1 (micron) """
+    if dty_unit is not None:
+        return dty_unit
+    if ds is not None:
+        return guess_dty_unit_from_ds(ds)
+    return 1.
+
+
 def _resolve_y0(ds, y0):
     """ y0 priority: argument, then ds.y0, then 0 """
     if y0 is None and ds is not None:
@@ -2215,7 +2308,8 @@ def locate_pairs_dty_omega(cf, pairs, ds=None, y0=None, min_det=1e-3):
     Each peak gives one linear equation (scanning-3DXRD only: the source is in
     the beam):
         dty - y0 = -(sx sin(omega) + sy cos(omega))
-    and the two equations of a pair are solved exactly.
+    and the two equations of a pair are solved exactly. omega is multiplied
+    by omegasign from cf.parameters, as in all the locate functions.
 
     Not for box beam: dty does not constrain the position, and one pair has
     too few equations (use locate_quadruplets). Not for omega-pairs either:
@@ -2242,8 +2336,8 @@ def locate_pairs_dty_omega(cf, pairs, ds=None, y0=None, min_det=1e-3):
     """
     i1, i2 = [np.asarray(i, dtype=np.intp) for i in pairs]
     y0 = _resolve_y0(ds, y0)
-    r1 = np.radians(cf.omega[i1])
-    r2 = np.radians(cf.omega[i2])
+    r1 = _omega_rad(cf, i1)
+    r2 = _omega_rad(cf, i2)
     # (sin w, cos w).(sx, sy) = y0 - dty, solved by Cramer's rule: no 2x2
     # matrix stack (memory), and no LinAlgError on a singular pair
     s1, c1, s2, c2 = np.sin(r1), np.cos(r1), np.sin(r2), np.cos(r2)
@@ -2262,7 +2356,7 @@ def locate_pairs_dty_omega(cf, pairs, ds=None, y0=None, min_det=1e-3):
     return sx, sy
 
 
-def locate_pairs_parallax(cf, pairs, ds=None, y0=None, dty_unit=1.):
+def locate_pairs_parallax(cf, pairs, ds=None, y0=None, dty_unit=None):
     """
     Locate the source of omega-pairs from the two-theta parallax, and write
     the result into cf as columns 'sx' and 'sy' (NaN for peaks that are not
@@ -2284,15 +2378,18 @@ def locate_pairs_parallax(cf, pairs, ds=None, y0=None, dty_unit=1.):
     The tth columns must be the raw ones (grain at the origin), not those
     from update_geometry_fpairs. The result does not depend on y0:
     dty_1 - y0 = -(dty_2 - y0) for the two peaks of a pair, so only
-    dty_1 - dty_2 is used. ds and y0 are kept for compatibility and are
-    not used.
+    dty_1 - dty_2 is used. y0 is kept for compatibility and is not used.
+    omega is multiplied by omegasign from cf.parameters.
 
+    ds       : ImageD11.sinograms.dataset (optional), for the dty unit
     dty_unit : float, length of one dty unit in the unit of the detector
-               distance. Default 1: dty in the same unit as the distance
-               (micron). Use 1000 for dty in mm, or
-               guess_dty_unit_from_ds(ds). (sx, sy) are returned in dty units.
+               distance (1 for micron, 1000 for mm). Default: guessed from
+               ds.dtymotor (guess_dty_unit_from_ds; micron, with a warning,
+               for an unknown motor), or 1 without ds. (sx, sy) are returned
+               in dty units.
     """
     i1, i2 = [np.asarray(i, dtype=np.intp) for i in pairs]
+    dty_unit = _resolve_dty_unit(ds, dty_unit)
     L = cf.parameters.get('distance') / dty_unit     # in dty units
 
     # check tth has not been updated before. otherwise, relocation will fail
@@ -2313,7 +2410,7 @@ def locate_pairs_parallax(cf, pairs, ds=None, y0=None, dty_unit=1.):
     # i1 source is at xlab = -dx, ylab = y0 - dty_1 = -dy;  i2 at +dx, +dy
 
     # -- averaged rotation (omega_2 ~ omega_1 + 180) --
-    r  = np.radians(cf.omega)
+    r  = _omega_rad(cf)
     co, so = np.cos(r), np.sin(r)
     co_av  = (co[i1] - co[i2]) / 2
     so_av  = (so[i1] - so[i2]) / 2
@@ -2334,7 +2431,7 @@ locate_omega_pairs = locate_pairs_parallax
 
 
 def locate_quadruplets(cf, quads, ds=None, y0=None, use_dty=None,
-                       dty_unit=1., block_size=100000):
+                       dty_unit=None, block_size=100000):
     """
     Locate the source of each quadruplet (see
     FriedelPairIndexer.match_quadruplets) by least squares, and write the
@@ -2364,15 +2461,17 @@ def locate_quadruplets(cf, quads, ds=None, y0=None, use_dty=None,
               and dty for scanning data
     quads   : (M, 4) int array of cf indices, as returned by
               match_quadruplets: [p, omega mate, eta mate, horizontal mate]
-    ds      : ImageD11.sinograms.dataset (optional), for its y0
+    ds      : ImageD11.sinograms.dataset (optional), for its y0 and the
+              dty unit
     y0      : float, dty of the rotation axis. Priority: this argument, then
               ds.y0, then 0. For box beam, y0 is the dty of the
               measurement (or leave cf without a dty column).
     use_dty : bool, add the beam equations (scanning-3DXRD). Default: True
               when cf has a dty column that varies, else False.
     dty_unit : float, length of one dty unit in the unit of the detector
-              distance. Default 1: dty in the same unit as the distance
-              (micron). Use 1000 for dty in mm, or guess_dty_unit_from_ds(ds).
+              distance (1 for micron, 1000 for mm). Default: guessed from
+              ds.dtymotor (guess_dty_unit_from_ds; micron, with a warning,
+              for an unknown motor), or 1 without ds.
     block_size : int, quadruplets fitted at once (memory ~0.5 kB each)
 
     Returns
@@ -2401,7 +2500,7 @@ def locate_quadruplets(cf, quads, ds=None, y0=None, use_dty=None,
     if use_dty and not has_dty:
         raise ValueError('use_dty needs a dty column in cf')
     y0 = _resolve_y0(ds, y0)
-    scale = 1. / dty_unit       # detector positions in dty units
+    scale = 1. / _resolve_dty_unit(ds, dty_unit)   # detector positions in dty units
 
     comp = transform.Ctransform(pars.parameters)
     M = len(quads)
@@ -2411,7 +2510,7 @@ def locate_quadruplets(cf, quads, ds=None, y0=None, use_dty=None,
     for start in range(0, M, block_size):
         sl = slice(start, min(start + block_size, M))
         t[sl], resid[sl] = _fit_quadruplets(
-            cf, quads[sl], sc, fc, comp, pars.get('omegasign'), y0,
+            cf, quads[sl], sc, fc, comp, _omegasign(cf), y0,
             has_dty, use_dty, scale)
 
     _write_sxy(cf, quads.T, (t[:, 0], t[:, 1], t[:, 2], resid),
@@ -2494,7 +2593,8 @@ def _choose_geometry_pair_type(cf, pair_type=None):
 
 
 def update_geometry_fpairs(cf, ds=None, pair_type=None, add_xyz_lab=False,
-                           y0=None, dty_unit=None, min_det=1e-3):
+                           y0=None, dty_unit=None, min_det=1e-3,
+                           tol_pair=np.inf, doplot=False):
     """
     Update the diffraction geometry of (scanning-)3DXRD data with Friedel
     pairs: same as cf.updateGeometry(), but each paired peak is computed from
@@ -2503,6 +2603,18 @@ def update_geometry_fpairs(cf, ds=None, pair_type=None, add_xyz_lab=False,
 
     One pair type sets the whole geometry and the source positions, so that
     'sx', 'sy' and the corrected columns always come from the same pairs.
+
+    Pair residual (returned, degree, NaN for unpaired peaks), a check that
+    the two peaks belong together:
+    - omega pairs: x_1 + D.x_2 = 2 o_1 + (s_1 - s_2) d_1, so its component
+      normal to the plane (beam, ray) is twice the distance of the source
+      to the beam axis, seen from the detector: ~ beam size / distance in
+      scanning-3DXRD, up to the sample size / distance for box beam.
+    - eta and horizontal pairs: |2theta_1 - 2theta_2| after the correction
+      (both peaks have the same true 2theta). If the correction increases
+      its median, a warning says to check dty_unit and y0.
+    A wrong partner gives a large residual. Look at its histogram
+    (plot_geometry_update) to choose tol_pair.
     By default it is the first pair type found in cf, in the order
     omega, eta, horizontal; pair_type forces one.
 
@@ -2540,10 +2652,17 @@ def update_geometry_fpairs(cf, ds=None, pair_type=None, add_xyz_lab=False,
     dty_unit    : float, length of one dty unit in the unit of the detector
                   distance. Default: guess_dty_unit_from_ds(ds).
     min_det     : float, see locate_pairs_dty_omega
+    tol_pair    : float (degree), largest pair residual accepted. Pairs
+                  above it keep the uncorrected geometry and NaN in sx, sy.
+                  np.inf (default) keeps all pairs. See the pair residual.
+    doplot      : bool, plot the check of the update
+                  (plot_geometry_update)
 
     Returns
     -------
     pair_type : str, the pair type used
+    residual  : cf-length array, pair residual (degree), NaN for peaks that
+                are not in a pair of that type
     """
     if cf.parameters is None:
         raise ValueError('No parameters in cf')
@@ -2571,31 +2690,173 @@ def update_geometry_fpairs(cf, ds=None, pair_type=None, add_xyz_lab=False,
     out = comp.xyz2geometry(xyz, cf.omega, pars.get('t_x'), pars.get('t_y'),
                             pars.get('t_z'))
     i1, i2 = get_pairs(cf, pair_type)
+    nrows = cf.nrows
 
     if pair_type == 'omega':
         # parallax needs the tth of a source on the rotation axis
         cf.addcolumn(comp.xyz2geometry(xyz, cf.omega)[:, 0], 'tth')
         locate_pairs_parallax(cf, (i1, i2), ds, dty_unit=dty_unit)
-        R = np.diag([-1., -1., 1.])
-        xyz_1 = 0.5 * (xyz[i1] - xyz[i2].dot(R))
-        xyz[i2] = xyz_1.dot(-R)
+        D = np.array([-1., -1., 1.])
+        xyz_1 = 0.5 * (xyz[i1] - xyz[i2] * D)
+        # residual: component of x_1 + D x_2 normal to the (beam, ray)
+        # plane, as an angle seen from the detector
+        v = xyz[i1] + xyz[i2] * D
+        dist = np.sqrt((xyz_1 * xyz_1).sum(axis=1))
+        nrm = np.stack((np.zeros(len(i1)), -xyz_1[:, 2], xyz_1[:, 1]), axis=1)
+        nrm_len = np.sqrt((nrm * nrm).sum(axis=1))
+        with np.errstate(invalid='ignore', divide='ignore'):
+            res = np.degrees(0.5 * np.abs((v * nrm).sum(axis=1)) /
+                             (nrm_len * dist))
+        del v, nrm
+        xyz[i2] = xyz_1 * -D
         xyz[i1] = xyz_1
         del xyz_1
         idx = np.concatenate((i1, i2))
+        out_pairs = comp.xyz2geometry(xyz[idx], cf.omega[idx])
     else:
         sx, sy = locate_pairs_dty_omega(cf, (i1, i2), ds, y0, min_det=min_det)
         idx = np.concatenate((i1, i2))
-        idx = idx[np.isfinite(sx[idx])]
         w = np.radians(cf.omega[idx] * pars.get('omegasign'))
         # source at the beam centre: lab (lx, 0, 0), lx = (R(w).s)_x
         xyz[idx, 0] -= (sx[idx] * np.cos(w) - sy[idx] * np.sin(w)) * dty_unit
-    out[idx] = comp.xyz2geometry(xyz[idx], cf.omega[idx])
+        out_pairs = comp.xyz2geometry(xyz[idx], cf.omega[idx])
+        # residual: both peaks of a pair have the same true 2theta, which
+        # the source correction must restore
+        n = len(i1)
+        res = np.abs(out_pairs[:n, 0] - out_pairs[n:, 0])
+        # the correction must reduce it, otherwise the source positions are
+        # wrong (dty_unit, y0)
+        res_raw = np.abs(out[i1, 0] - out[i2, 0])
+        ok = np.isfinite(res) & np.isfinite(res_raw)
+        if ok.any() and np.median(res[ok]) > np.median(res_raw[ok]):
+            logger.warning('update_geometry_fpairs: the correction increases '
+                           'the %s pair mismatch (median %.3g -> %.3g deg). '
+                           'Check dty_unit and y0.', pair_type,
+                           np.median(res_raw[ok]), np.median(res[ok]))
+
+    # keep the pairs: finite and below tol_pair (np.inf keeps all, except
+    # pairs that could not be located)
+    keep = np.isfinite(res) & (res <= tol_pair)
+    if tol_pair == np.inf:
+        keep |= np.isfinite(out_pairs[:len(i1), 0]) & np.isfinite(
+            out_pairs[len(i1):, 0])
+    nbad = len(i1) - keep.sum()
+    if nbad:
+        logger.warning('update_geometry_fpairs: %d of %d %s pairs above '
+                       'tol_pair or not located: uncorrected geometry',
+                       nbad, len(i1), pair_type)
+    keep2 = np.concatenate((keep, keep))
+    out[idx[keep2]] = out_pairs[keep2]
+    del out_pairs
+    for name in ('sx', 'sy'):
+        col = cf.getcolumn(name).copy()
+        col[idx[~keep2]] = np.nan
+        cf.addcolumn(col, name)
+    resid = np.full(nrows, np.nan)
+    resid[i1] = res
+    resid[i2] = res
     if 'sz' in cf.titles:
         cf.sz[:] = np.nan
+    _check_source_scale(cf, idx[keep2], pair_type)
 
     for i, name in enumerate(("tth", "eta", "ds", "gx", "gy", "gz")):
         cf.addcolumn(out[:, i], name)
     if add_xyz_lab:
+        xyz_raw = comp.sf2xyz(sc, fc)
+        xyz[idx[~keep2]] = xyz_raw[idx[~keep2]]
+        del xyz_raw
         for i, name in enumerate(('xl', 'yl', 'zl')):
             cf.addcolumn(xyz[:, i], name)
+    if doplot:
+        plot_geometry_update(cf, resid, tol_pair=tol_pair)
+    return pair_type, resid
     return pair_type
+
+
+def _check_source_scale(cf, idx, pair_type, low=0.01, high=3.):
+    """ warn when the source positions do not match the dty scan range:
+    usually a wrong dty_unit (or y0) """
+    if 'dty' not in cf.titles or len(idx) == 0:
+        return
+    half_range = 0.5 * np.ptp(cf.dty)
+    if not half_range > 0:
+        return
+    r = np.sqrt(cf.sx[idx] ** 2 + cf.sy[idx] ** 2)
+    r = r[np.isfinite(r)]
+    if len(r) == 0:
+        return
+    ratio = np.median(r) / half_range
+    if ratio > high or ratio < low:
+        logger.warning('update_geometry_fpairs: median source distance to '
+                       'the rotation axis (%g) is %.3g x half the dty range '
+                       '(%g), from %s pairs. Check dty_unit and y0.',
+                       np.median(r), ratio, half_range, pair_type)
+
+
+def _raw_tth(cf):
+    """ 2theta as cf.updateGeometry() gives it (no pair correction) """
+    pars = cf.parameters
+    if "sc" in cf.titles and "fc" in cf.titles:
+        sc, fc = cf.sc, cf.fc
+    else:
+        sc, fc = cf.xc, cf.yc
+    comp = transform.Ctransform(pars.parameters)
+    return comp.xyz2geometry(comp.sf2xyz(sc, fc), cf.omega, pars.get('t_x'),
+                             pars.get('t_y'), pars.get('t_z'))[:, 0]
+
+
+def plot_geometry_update(cf, residual, tol_pair=np.inf, bins=200, zoom=0.1):
+    """
+    Check of update_geometry_fpairs, on the peaks with a finite pair
+    residual (residual: cf-length array returned by update_geometry_fpairs):
+    - corrected minus raw 2theta against raw 2theta: the shift should be
+      smooth in 2theta (sample size / distance); isolated points far from
+      the band are suspicious pairs;
+    - histogram of the pair residual, with tol_pair;
+    - 2theta histograms of the most populated ring (+- zoom degree) before
+      and after the correction: the ring should get narrower.
+    """
+    import matplotlib.pyplot as plt   # not at import: needs a backend
+    residual = np.asarray(residual)
+    if len(residual) != cf.nrows:
+        raise ValueError('residual must be the cf-length array returned by '
+                         'update_geometry_fpairs')
+    m = np.isfinite(residual)
+    tth_raw = _raw_tth(cf)[m]
+    tth = cf.tth[m]
+    res = residual[m]
+    fig, axes = plt.subplots(1, 3, figsize=(16, 4.5))
+    ax = axes[0]
+    ax.hist2d(tth_raw, tth - tth_raw, bins=bins, cmin=1, rasterized=True)
+    ax.set(xlabel=r'raw $2\theta$ ($^\circ$)',
+           ylabel=r'corrected - raw $2\theta$ ($^\circ$)',
+           title='2theta shift')
+    ax = axes[1]
+    pos = res[res > 0]
+    if len(pos):
+        edges = np.logspace(np.log10(pos.min()), np.log10(pos.max()) + 1e-9,
+                            bins // 2)
+        ax.hist(pos, bins=edges, color='steelblue')
+        ax.set_xscale('log')
+    if np.isfinite(tol_pair):
+        ax.axvline(tol_pair, color='firebrick', ls='--',
+                   label='tol_pair = %g' % tol_pair)
+        ax.legend()
+    ax.set(xlabel=r'pair residual ($^\circ$)', ylabel='peaks',
+           title='pair residual (N = %d peaks)' % m.sum())
+    ax = axes[2]
+    # zoom on the most populated ring
+    fine = np.arange(tth.min(), tth.max() + 0.005, 0.005)
+    h, _ = np.histogram(tth, bins=fine)
+    c = fine[np.argmax(h)] + 0.0025
+    edges = np.linspace(c - zoom, c + zoom, bins // 2)
+    centres = 0.5 * (edges[1:] + edges[:-1])
+    for data, label, color in ((tth_raw, 'raw', 'tab:blue'),
+                               (tth, 'corrected', 'tab:orange')):
+        h, _ = np.histogram(data, bins=edges)
+        ax.plot(centres, h, '-', color=color, label=label)
+    ax.set(xlabel=r'$2\theta$ ($^\circ$)', ylabel='peaks',
+           title=r'strongest ring, $2\theta$ = %.3f$^\circ$' % c)
+    ax.legend()
+    plt.tight_layout()
+    return fig, axes
