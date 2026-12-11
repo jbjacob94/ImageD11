@@ -904,11 +904,7 @@ class FriedelPairIndexer:
         verbose = self.logger.getEffectiveLevel() < 30
         self.scales = None
         if self.autoscale:
-            # pilot on at most 20000 reference peaks
-            rng = np.random.RandomState(0)
-            pilot = idx1 if len(idx1) <= 20000 else np.sort(
-                rng.choice(idx1, 20000, replace=False))
-            self.estimate_search_scales([(pilot, idx2)], pair_type, n_threads)
+            self.estimate_search_scales([(idx1, idx2)], pair_type, n_threads)
         self.run_pairing(idx1, idx2,
                          pair_type = pair_type,
                          t_max = timeout,
@@ -980,15 +976,15 @@ class FriedelPairIndexer:
 
         self.scales = None
         if self.autoscale:
-            # pilot on up to 10 valid chunks spread over the list; a frame can
-            # hold a single peak: use the corresponding scans for frames
+            # pilot on valid chunks in random order, until enough pairs are
+            # found; a frame can hold a single peak: use scans for frames
             pilot_type = 'scans' if chunk_type == 'frames' else chunk_type
             pvalid = np.nonzero(getattr(self.PeakSubsets,
                                         'valid_' + pilot_type + '_subsets'))[0]
-            pick = pvalid[np.unique(np.linspace(0, len(pvalid) - 1, 10).astype(int))]
+            pvalid = np.random.RandomState(0).permutation(pvalid)
             self.estimate_search_scales(
-                [self.PeakSubsets.select_pair(p, pilot_type, return_as='idx')
-                 for p in pick], pair_type, n_threads=1)
+                (self.PeakSubsets.select_pair(p, pilot_type, return_as='idx')
+                 for p in pvalid), pair_type, n_threads=-1)
 
         #- - 2. Friedel pair matching (parallelize across chunks) ----------------
         self.logger.info('--- FRIEDEL PAIR MATCHING ---')
@@ -1217,23 +1213,35 @@ class FriedelPairIndexer:
 
         
     def estimate_search_scales(self, subsets, pair_type='omega', n_threads=-1,
-                               min_pairs=100):
+                               min_pairs=100, target_pairs=20000, max_refs=20000):
         """
-        Pilot search with the tolerances (scales = tolerances) on a list of
-        (idx1, idx2) subsets, then dispersion of the g-vector residuals of the
-        pairs found (see _gvec_residuals). Sets and returns self.scales =
+        Pilot search with the tolerances (scales = tolerances) on an iterable
+        of (idx1, idx2) subsets, then dispersion of the g-vector residuals of
+        the pairs found (see _gvec_residuals). Sets and returns self.scales =
         {'ang_g': 3 sigma_ang_g, 'dg_rel': 3 sigma_dg_rel}, or None (scales =
         tolerances) if fewer than min_pairs pairs are found.
         The pilot pairs are those accepted by the tolerances: sigma is
         truncated at the tolerances.
+        Subsets are searched in the given order until target_pairs pairs are
+        found (relative error on sigma ~ 1/sqrt(2 N): 0.5 % for 20000 pairs).
+        At most max_refs random reference peaks are searched per subset. The
+        pilot uses greedy assignment without intensity_weight: the scales only
+        describe the g-vector geometry.
         """
         kw = self._pairing_kwargs(n_threads=n_threads, verbose=False, t_max=None)
-        kw['scales'] = None
-        i1, i2 = [], []
+        kw.update(scales=None, intensity_weight=None, assignment='greedy')
+        rng = np.random.RandomState(0)
+        i1, i2 = [np.zeros(0, dtype=int)], [np.zeros(0, dtype=int)]
+        n_found = 0
         for idx1, idx2 in subsets:
+            if len(idx1) > max_refs:
+                idx1 = np.sort(rng.choice(idx1, max_refs, replace=False))
             out = match_pairs(self.cf, idx1, idx2, pair_type=pair_type, **kw)
             i1.append(out['idx'][0::2])
             i2.append(out['idx'][1::2])
+            n_found += len(i1[-1])
+            if n_found >= target_pairs:
+                break
         i1, i2 = np.concatenate(i1), np.concatenate(i2)
         if len(i1) < min_pairs:
             self.logger.warning('autoscale: only %d pilot pairs, scales = '
