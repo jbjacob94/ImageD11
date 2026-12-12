@@ -69,6 +69,14 @@ def guess_tol_dg_rel(ds, pars, y0, dty_unit, margin=1.5, floor=1e-3):
     return max(margin * 2. * R / pars.get('distance'), floor)
 
 
+def is_half_acquisition(cf):
+    """
+    True for a 180 deg omega range (same test as friedel_pairs.PeakSubsets):
+    no omega pairs (they are 180 deg apart) and no quadruplets.
+    """
+    return bool(cf.omega.max() - cf.omega.min() < 181)
+
+
 def scan_intensity(cf, ds):
     """ total intensity of the peaks of each dty scan (ds.ybincens order) """
     edges = np.asarray(ds.ybinedges)
@@ -86,6 +94,9 @@ def fit_y0_dty_symmetry(cf, ds, y0_guess, half_range=None, n_steps=401,
     loss is
         mean_d [ (I(y0 + d) - I(y0 - d)) / (I(y0 + d) + I(y0 - d)) ]^2
     over the d where both sides are inside the scanned range.
+    For a 180 deg acquisition, mirror scans no longer see the same
+    reflections; the profile is only symmetric for a roughly cylindrical
+    sample (I(dty) ~ chord length), so this y0 is approximate.
 
     half_range : trial y0 within y0_guess +- half_range (default: a quarter
                  of the dty range, so that a y0_guess far off is still found)
@@ -604,7 +615,10 @@ def save_pars_json(pars, parfile_start, folder, geometry_name='geometry_fpairs.p
       if it is a json file; if it is a .par file with cell parameters, one
       phase "phase" pointing to it; otherwise none.
 
-    An existing folder/pars.json is first renamed pars_before_fpairs.json.
+    An existing json file is never renamed or changed if it is
+    parfile_start (it may be shared by other datasets): the new one is then
+    written as <json_name>_fpairs.json. Otherwise folder/json_name is
+    (over)written.
     Returns the path of the json file (to set ds.parfile).
     """
     geometry, _ = parameters.AnalysisSchema.split_parameters_objs(pars)
@@ -618,15 +632,15 @@ def save_pars_json(pars, parfile_start, folder, geometry_name='geometry_fpairs.p
         with open(parfile_start) as f:
             old = json.load(f)
         for name, entry in old.get('phases', {}).items():
-            phases[name] = {'file': parameters.rel_to_absolute(entry['file'], parfile_start)}
+            phases[name] = {'file': os.path.normpath(parameters.rel_to_absolute(entry['file'], parfile_start))}
     else:
         _, ph = parameters.AnalysisSchema.split_parameters_objs(parameters.from_file(parfile_start))
         if any('cell' in k for k in ph.parameters):
             phases['phase'] = {'file': os.path.abspath(parfile_start)}
 
     json_path = os.path.join(folder, json_name)
-    if os.path.exists(json_path):
-        os.rename(json_path, os.path.join(folder, 'pars_before_fpairs.json'))
+    if os.path.realpath(json_path) == os.path.realpath(parfile_start):
+        json_path = os.path.splitext(json_path)[0] + '_fpairs.json'
     with open(json_path, 'w') as f:
         f.write(json.dumps({'geometry': {'file': geometry_name}, 'phases': phases}, indent=2))
     return json_path
