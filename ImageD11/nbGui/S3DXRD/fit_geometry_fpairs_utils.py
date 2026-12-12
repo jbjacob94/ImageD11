@@ -207,6 +207,78 @@ def fit_y0_quadruplets(cf, quads, y0_guess, n_iter=5, clip=3.):
     return y0, sigma, int(use.sum()), sc
 
 
+def fit_y0_sharpness(cf, ds, y0_guess, pair_type='eta', half_range=None, bin_size=None,
+                     n_coarse=41, n_fine=41, n_shifts=3, max_pairs=200000, seed=0,
+                     doplot=True):
+    """
+    y0 from the sharpness of the source map of one pair type (eta pairs by
+    default), as the rotation centre in tomography. The source of a pair
+    located from dty and omega moves by about dy0 when y0 is off by dy0, in a
+    direction that turns with omega: a wrong y0 blurs each point of the map
+    into an arc of radius ~dy0. y0 is the minimum of the map entropy
+    (see sharpness), searched on a coarse grid (y0_guess +- half_range),
+    then on a fine grid (+- 2 coarse steps around the best one), refined by a
+    parabola through the 5 lowest points.
+    Independent of the detector geometry (dty and omega only); works for
+    180 deg acquisitions (no quadruplets needed).
+
+    half_range : default the larger of 5 dty steps and 10 % of the dty range
+    bin_size   : map bins, default a quarter of the dty step
+    n_shifts   : the entropy is averaged over n_shifts^2 grids shifted by
+                 bin_size / n_shifts (smooths the binning noise)
+    max_pairs  : random subset of the pairs (time)
+    Returns y0, and the (trial y0, entropy) arrays of the fine grid.
+    """
+    i1, i2 = fp.get_pairs(cf, pair_type)
+    if len(i1) > max_pairs:
+        keep = np.sort(np.random.RandomState(seed).choice(len(i1), max_pairs, replace=False))
+        i1, i2 = i1[keep], i2[keep]
+    yc = np.asarray(ds.ybincens, dtype=float)
+    ystep = float(np.median(np.diff(yc)))
+    if half_range is None:
+        half_range = max(5 * ystep, 0.1 * (yc.max() - yc.min()))
+    if bin_size is None:
+        bin_size = ystep / 4.
+    r = np.max(np.abs(yc - y0_guess)) + half_range + 2 * bin_size
+    n = int(np.ceil(r / bin_size))
+    bins = np.arange(-n, n + 1) * bin_size
+    shifts = np.arange(n_shifts) * bin_size / n_shifts
+
+    def entropy(y0):
+        # mean over n_shifts x n_shifts shifted grids: less binning noise
+        sx, sy = fp.locate_pairs_dty_omega(cf, (i1, i2), ds, y0=y0)
+        sx, sy = sx[i1], sy[i1]
+        return np.mean([sharpness(sx + dx, sy + dy, bins)['entropy'] for dx in shifts for dy in shifts])
+
+    tc = y0_guess + np.linspace(-half_range, half_range, n_coarse)
+    ec = np.array([entropy(t) for t in tc])
+    step = tc[1] - tc[0]
+    tbest = tc[np.nanargmin(ec)]
+    tf = tbest + np.linspace(-2 * step, 2 * step, n_fine)
+    ef = np.array([entropy(t) for t in tf])
+    k = int(np.nanargmin(ef))
+    y0 = tf[k]
+    sel = slice(max(k - 2, 0), min(k + 3, len(tf)))
+    if sel.stop - sel.start == 5:
+        a, b, c = np.polyfit(tf[sel], ef[sel], 2)
+        if a > 0 and abs(-b / (2 * a) - y0) < 2 * (tf[1] - tf[0]):
+            y0 = -b / (2 * a)
+    if doplot:
+        import matplotlib.pyplot as plt
+        fig, ax = plt.subplots(1, 2, figsize=(12, 4))
+        ax[0].plot(tc, ec, '.-')
+        ax[0].axvline(y0_guess, color='k', ls=':', label='start %.3f' % y0_guess)
+        ax[0].axvline(y0, color='r', ls='--', label='fit %.4f' % y0)
+        ax[0].set(xlabel='trial y0', ylabel='entropy (lower = sharper)',
+                  title='%s pair map, coarse' % pair_type)
+        ax[0].legend()
+        ax[1].plot(tf, ef, '.-')
+        ax[1].axvline(y0, color='r', ls='--')
+        ax[1].set(xlabel='trial y0', ylabel='entropy', title='fine')
+        fig.tight_layout()
+    return y0, tf, ef
+
+
 def pair_summary(cf, pair_types=PAIR_TYPES):
     """ number of pairs (quadruplets) and fraction of paired peaks / intensity, per pair type """
     I = cf.sum_intensity
